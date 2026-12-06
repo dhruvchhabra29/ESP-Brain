@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "bootloader_random.h"
+#include "contribution.h"
 #include "driver/uart.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -29,7 +30,7 @@
 static const char *TAG = "usb_storage";
 
 typedef enum {
-    DISCONNECTED, ENUMERATING, MOUNTING, READY, DRAINING, ERROR,
+    DISCONNECTED, ENUMERATING, MOUNTING, READY, DRAINING, UNMOUNTED, ERROR,
 } storage_state_t;
 
 typedef struct {
@@ -43,7 +44,7 @@ typedef struct {
 static const char *const state_names[] = {
     [DISCONNECTED] = "DISCONNECTED", [ENUMERATING] = "ENUMERATING",
     [MOUNTING] = "MOUNTING", [READY] = "READY", [DRAINING] = "DRAINING",
-    [ERROR] = "ERROR",
+    [UNMOUNTED] = "UNMOUNTED", [ERROR] = "ERROR",
 };
 
 typedef struct {
@@ -56,6 +57,7 @@ static const rgb_color_t state_colors[] = {
     [MOUNTING] = {24, 12, 0},
     [READY] = {0, 24, 0},
     [DRAINING] = {16, 0, 16},
+    [UNMOUNTED] = {0, 0, 24},
     [ERROR] = {24, 0, 0},
 };
 
@@ -67,7 +69,7 @@ static msc_host_device_handle_t device;
 static msc_host_vfs_handle_t volume;
 static storage_state_t state;
 static unsigned mounted_epoch;
-static record_store_t store;
+static record_store_t store, inbox;
 
 static void show_color(rgb_color_t color)
 {
@@ -139,7 +141,7 @@ static void host_events(void *arg)
     }
 }
 
-static bool release_device(void)
+static bool unmount_volume(void)
 {
     atomic_fetch_add(&generation, 1);
     if (volume) {
@@ -149,6 +151,14 @@ static bool release_device(void)
             return false;
         }
         volume = NULL;
+    }
+    return true;
+}
+
+static bool release_device(void)
+{
+    if (!unmount_volume()) {
+        return false;
     }
     if (device) {
         esp_err_t error = msc_host_uninstall_device(device);
@@ -168,6 +178,57 @@ static int media_guard(void *context)
         ? ENODEV : 0;
 }
 
+static int recover_collection(record_store_t *collection, const char *label)
+{
+    unsigned recovered, retained;
+    int result = store_recover(collection, media_guard, NULL, &recovered, &retained);
+    ESP_LOGI(TAG, "%s recovery promoted=%u retained=%u", label, recovered, retained);
+    if (result == EAGAIN) {
+        ESP_LOGW(TAG, "Recovery scan limit reached; pending records remain on disk");
+        return 0;
+    }
+    return result;
+}
+
+static void mount_volume(void)
+{
+    transition(MOUNTING);
+    const esp_vfs_fat_mount_config_t config = {
+        .format_if_mount_failed = false,
+        .max_files = 4,
+    };
+    esp_err_t error = msc_host_vfs_register(device, MOUNT_PATH, &config, &volume);
+    if (error != ESP_OK) {
+        ESP_LOGW(TAG, "Existing FAT mount failed: %s", esp_err_to_name(error));
+        unmount_volume();
+        transition(ERROR);
+        return;
+    }
+
+    int result = media_guard(NULL);
+    if (!result) {
+        result = store_open(&store, MOUNT_PATH);
+    }
+    if (!result) {
+        result = recover_collection(&store, "records");
+    }
+    if (!result) {
+        result = store_open_inbox(&inbox, MOUNT_PATH);
+    }
+    if (!result) {
+        result = recover_collection(&inbox, "inbox");
+    }
+    if (result) {
+        ESP_LOGE(TAG, "Storage initialization failed: errno=%d", result);
+        unmount_volume();
+        transition(ERROR);
+        return;
+    }
+
+    atomic_fetch_add(&generation, 1);
+    transition(READY);
+}
+
 static void mount_device(uint8_t address)
 {
     if (device || volume || atomic_load(&event_overflow)) {
@@ -181,42 +242,7 @@ static void mount_device(uint8_t address)
         transition(ERROR);
         return;
     }
-
-    transition(MOUNTING);
-    const esp_vfs_fat_mount_config_t config = {
-        .format_if_mount_failed = false,
-        .max_files = 4,
-    };
-    error = msc_host_vfs_register(device, MOUNT_PATH, &config, &volume);
-    if (error != ESP_OK) {
-        ESP_LOGW(TAG, "Existing FAT mount failed: %s", esp_err_to_name(error));
-        release_device();
-        transition(ERROR);
-        return;
-    }
-
-    int result = media_guard(NULL);
-    if (!result) {
-        result = store_open(&store, MOUNT_PATH);
-    }
-    if (!result) {
-        unsigned recovered, retained;
-        result = store_recover(&store, media_guard, NULL, &recovered, &retained);
-        ESP_LOGI(TAG, "Recovery promoted=%u retained=%u", recovered, retained);
-        if (result == EAGAIN) {
-            ESP_LOGW(TAG, "Recovery scan limit reached; pending records remain on disk");
-            result = 0;
-        }
-    }
-    if (result) {
-        ESP_LOGE(TAG, "Storage initialization failed: errno=%d", result);
-        release_device();
-        transition(ERROR);
-        return;
-    }
-
-    atomic_fetch_add(&generation, 1);
-    transition(READY);
+    mount_volume();
 }
 
 static int available_bytes(uint64_t *available, void *context)
@@ -265,14 +291,23 @@ static int uart_sink(const void *data, size_t size, void *context)
     return uart_write_bytes(UART_NUM_0, data, size) == (int)size ? 0 : EIO;
 }
 
+static int uart_match(const store_record_t *record, void *context)
+{
+    int error = request_guard(context);
+    if (error) {
+        return error;
+    }
+    return printf("MATCH %s %s %zu\n", record->id, record->sha256, record->size) < 0 ? EIO : 0;
+}
+
 static void run_request(request_t *request)
 {
     if (request->command == STORAGE_STATUS) {
         printf("STATE %s\n", state_names[state]);
         return;
     }
-    if (state != READY || request->generation != atomic_load(&generation) ||
-        media_guard(NULL)) {
+    if (request->generation != atomic_load(&generation) || media_guard(NULL) ||
+        (state != READY && request->command != STORAGE_MOUNT)) {
         puts("ERR 503 storage unavailable");
         return;
     }
@@ -292,7 +327,7 @@ static void run_request(request_t *request)
         }
         printf("REQUEST %s\n", request->id);
         result = store_save(&store, request->id, demo, sizeof(demo) - 1,
-                            available_bytes, NULL, &record, &replayed);
+                            available_bytes, media_guard, NULL, &record, &replayed);
         if (!result && !media_guard(NULL)) {
             printf("%s %s %s %zu\n", replayed ? "REPLAY" : "SAVED", record.id,
                    record.sha256, record.size);
@@ -314,10 +349,65 @@ static void run_request(request_t *request)
         }
         break;
     }
+    case STORAGE_MOUNT:
+        if (!device) {
+            puts("ERR 503 no attached USB drive");
+        } else if (volume && state != READY) {
+            puts("ERR 500 volume cleanup required");
+        } else {
+            if (!volume) {
+                mount_volume();
+            }
+            if (state == READY) {
+                puts("MOUNTED");
+            } else {
+                puts("ERR 503 mount failed");
+            }
+        }
+        break;
+    case STORAGE_INBOX_DEMO: {
+        static const char source[] = "# Synthetic development report\nVerified storage readback on the bench.\n";
+        const contribution_t report = {
+            .project_id = "demo-project",
+            .contributor = "uart-bench",
+            .source_id = "storage-bench-report-1",
+            .title = "Storage bench report",
+            .source = source,
+            .source_size = sizeof(source) - 1,
+        };
+        int replayed;
+        result = contribution_save(&inbox, &report, available_bytes, media_guard, NULL, &record, &replayed);
+        if (!result && !media_guard(NULL)) {
+            printf("%s %s %s %zu\n", replayed ? "INBOX_REPLAY" : "INBOX_SAVED",
+                   record.id, record.sha256, record.size);
+        }
+        break;
+    }
+    case STORAGE_INBOX_READ:
+    case STORAGE_INBOX_PROVENANCE:
+        if (request->command == STORAGE_INBOX_READ) {
+            result = store_read(&inbox, request->id, &record, uart_sink, request);
+        } else {
+            result = store_read_provenance(&inbox, request->id, &record, uart_sink, request);
+        }
+        if (!result && !media_guard(NULL)) {
+            printf("\nINBOX_READ %s\n", record.id);
+        }
+        break;
+    case STORAGE_INBOX_FIND: {
+        unsigned next;
+        int more;
+        result = store_find_keyword(&inbox, request->id, request->offset, uart_match,
+                                    request_guard, request, &next, &more);
+        if (!result && !media_guard(NULL)) {
+            printf("FIND next=%u more=%d\n", next, more);
+        }
+        break;
+    }
     case STORAGE_EJECT:
         transition(DRAINING);
-        if (release_device()) {
-            transition(DISCONNECTED);
+        if (unmount_volume()) {
+            transition(UNMOUNTED);
             puts("EJECTED safe to remove");
         } else {
             transition(ERROR);
@@ -416,7 +506,7 @@ esp_err_t usb_storage_start(void)
 
 esp_err_t usb_storage_submit(storage_command_t command, const char *id, unsigned offset)
 {
-    if (id && !store_valid_id(id)) {
+    if (command == STORAGE_INBOX_FIND ? !store_valid_keyword(id) : (id && !store_valid_id(id))) {
         return ESP_ERR_INVALID_ARG;
     }
     if (atomic_load(&event_overflow)) {

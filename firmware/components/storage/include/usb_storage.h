@@ -9,6 +9,11 @@ typedef enum {
     STORAGE_READ,
     STORAGE_EXPORT,
     STORAGE_EJECT,
+    STORAGE_MOUNT,
+    STORAGE_INBOX_DEMO,
+    STORAGE_INBOX_READ,
+    STORAGE_INBOX_PROVENANCE,
+    STORAGE_INBOX_FIND,
 } storage_command_t;
 
 esp_err_t usb_storage_start(void);

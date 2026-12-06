@@ -17,7 +17,7 @@
 #include <openssl/sha.h>
 #endif
 
-#define MANIFEST_LIMIT 180
+#define MANIFEST_LIMIT 320
 #define PATH_LIMIT 160
 #define RECOVERY_SCAN_LIMIT 4096
 
@@ -27,7 +27,7 @@ int store_valid_id(const char *id)
            strspn(id, "0123456789abcdef") == STORE_ID_LENGTH;
 }
 
-static int fingerprint(const void *data, size_t size, char hash[STORE_HASH_LENGTH + 1])
+int store_sha256(const void *data, size_t size, char hash[STORE_HASH_LENGTH + 1])
 {
     unsigned char digest[32];
     static const char hex[] = "0123456789abcdef";
@@ -63,10 +63,12 @@ static int ensure_directory(const char *path)
     return S_ISDIR(entry.st_mode) ? 0 : ENOTDIR;
 }
 
-int store_open(record_store_t *store, const char *trusted_mount)
+static int open_collection(record_store_t *store, const char *trusted_mount, int inbox)
 {
+    store->has_provenance = inbox;
+    const char *collection = inbox ? "v2/raw/inbox" : "v1/records";
     int written = snprintf(store->records, sizeof(store->records),
-                           "%s/esp-brain/v1/records", trusted_mount);
+                           "%s/esp-brain/%s", trusted_mount, collection);
     if (written < 0 || (size_t)written >= sizeof(store->records)) {
         return ENAMETOOLONG;
     }
@@ -83,6 +85,16 @@ int store_open(record_store_t *store, const char *trusted_mount)
         }
     }
     return ensure_directory(path);
+}
+
+int store_open(record_store_t *store, const char *trusted_mount)
+{
+    return open_collection(store, trusted_mount, 0);
+}
+
+int store_open_inbox(record_store_t *store, const char *trusted_mount)
+{
+    return open_collection(store, trusted_mount, 1);
 }
 
 static int read_file(const char *path, void *data, size_t capacity, size_t *size)
@@ -126,6 +138,13 @@ static int write_file(const char *path, const void *data, size_t size)
 
 static size_t render_manifest(const store_record_t *record, char out[MANIFEST_LIMIT])
 {
+    if (record->provenance_size) {
+        return (size_t)snprintf(out, MANIFEST_LIMIT,
+                                "{\"schema_version\":2,\"id\":\"%s\",\"size\":%zu,\"sha256\":\"%s\","
+                                "\"provenance_size\":%zu,\"provenance_sha256\":\"%s\"}\n",
+                                record->id, record->size, record->sha256,
+                                record->provenance_size, record->provenance_sha256);
+    }
     return (size_t)snprintf(out, MANIFEST_LIMIT,
                             "{\"schema_version\":1,\"id\":\"%s\",\"size\":%zu,\"sha256\":\"%s\"}\n",
                             record->id, record->size, record->sha256);
@@ -139,7 +158,7 @@ static void record_path(const record_store_t *store, const char *id, int pending
 
 static int verify(record_store_t *store, const char *id, int pending, store_record_t *record)
 {
-    char path[PATH_LIMIT + 16], directory[PATH_LIMIT], manifest[MANIFEST_LIMIT];
+    char path[PATH_LIMIT + 20], directory[PATH_LIMIT], manifest[MANIFEST_LIMIT];
     record_path(store, id, pending, directory);
     struct stat entry;
     if (stat(directory, &entry) != 0) {
@@ -167,9 +186,26 @@ static int verify(record_store_t *store, const char *id, int pending, store_reco
 
     strcpy(record->id, id);
     record->size = note_size;
-    error = fingerprint(store->scratch, note_size, record->sha256);
+    error = store_sha256(store->scratch, note_size, record->sha256);
     if (error) {
         return error;
+    }
+    record->provenance_size = 0;
+    record->provenance_sha256[0] = 0;
+    if (store->has_provenance) {
+        snprintf(path, sizeof(path), "%s/provenance.json", directory);
+        error = read_file(path, store->provenance, sizeof(store->provenance),
+                          &record->provenance_size);
+        if (error == ENOENT || error == EFBIG || (!error && !record->provenance_size)) {
+            return EILSEQ;
+        }
+        if (error) {
+            return error;
+        }
+        error = store_sha256(store->provenance, record->provenance_size, record->provenance_sha256);
+        if (error) {
+            return error;
+        }
     }
     char expected[MANIFEST_LIMIT];
     size_t expected_size = render_manifest(record, expected);
@@ -192,30 +228,76 @@ static int promote(record_store_t *store, const char *id)
     return rename(pending, committed) == 0 ? 0 : errno;
 }
 
-int store_save(record_store_t *store, const char *id, const void *data, size_t size,
-               store_space_t space, void *context, store_record_t *record, int *replayed)
+static int check_guard(store_guard_t guard, void *context)
 {
-    if (!store_valid_id(id) || !data || size == 0 || size > STORE_NOTE_LIMIT || !space) {
+    return guard ? guard(context) : 0;
+}
+
+static int finish_pending(record_store_t *store, const char *id, store_guard_t guard,
+                          void *context, store_record_t *record)
+{
+    int error = check_guard(guard, context);
+    if (!error) {
+        error = promote(store, id);
+    }
+    if (!error) {
+        error = check_guard(guard, context);
+    }
+    if (!error) {
+        error = verify(store, id, 0, record);
+    }
+    return error ? error : check_guard(guard, context);
+}
+
+static int matches(const store_record_t *expected, const store_record_t *actual)
+{
+    return strcmp(expected->sha256, actual->sha256) == 0 &&
+           strcmp(expected->provenance_sha256, actual->provenance_sha256) == 0;
+}
+
+int store_save_bundle(record_store_t *store, const char *id, const store_payload_t *payload,
+                      store_space_t space, store_guard_t guard, void *context,
+                      store_record_t *record, int *replayed)
+{
+    if (!store_valid_id(id) || !payload || !payload->note || !payload->size ||
+        payload->size > STORE_NOTE_LIMIT || !space ||
+        payload->provenance_size > STORE_PROVENANCE_LIMIT ||
+        (store->has_provenance && (!payload->provenance || !payload->provenance_size)) ||
+        (!store->has_provenance && payload->provenance_size)) {
         return EINVAL;
     }
-    store_record_t expected = {.size = size};
+    store_record_t expected = {.size = payload->size, .provenance_size = payload->provenance_size};
     strcpy(expected.id, id);
-    int error = fingerprint(data, size, expected.sha256);
+    int error = check_guard(guard, context);
+    if (!error) {
+        error = store_sha256(payload->note, payload->size, expected.sha256);
+    }
+    if (!error && payload->provenance_size) {
+        error = store_sha256(payload->provenance, payload->provenance_size, expected.provenance_sha256);
+    }
     if (error) {
         return error;
     }
     *replayed = 1;
     error = verify(store, id, 0, record);
     if (error == 0) {
-        return strcmp(expected.sha256, record->sha256) == 0 ? 0 : EEXIST;
+        error = check_guard(guard, context);
+        if (error) {
+            return error;
+        }
+        return matches(&expected, record) ? 0 : EEXIST;
     }
     if (error != ENOENT) {
         return error;
     }
 
+    error = check_guard(guard, context);
+    if (error) {
+        return error;
+    }
     error = verify(store, id, 1, record);
     if (error == 0) {
-        if (strcmp(expected.sha256, record->sha256) != 0) {
+        if (!matches(&expected, record)) {
             return EEXIST;
         }
     } else if (error == ENOENT) {
@@ -224,27 +306,51 @@ int store_save(record_store_t *store, const char *id, const void *data, size_t s
         if (error) {
             return error;
         }
-        // Reserve space for the volume plus three worst-case FAT32 allocations.
-        if (available < STORE_HEADROOM + 3 * 65536 + size) {
+        unsigned allocations = store->has_provenance ? 4 : 3;
+        if (available < STORE_HEADROOM + allocations * 65536 + payload->size +
+                        payload->provenance_size) {
             return ENOSPC;
         }
-        char directory[PATH_LIMIT], path[PATH_LIMIT + 16], manifest[MANIFEST_LIMIT];
+        error = check_guard(guard, context);
+        if (error) {
+            return error;
+        }
+        char directory[PATH_LIMIT], path[PATH_LIMIT + 20], manifest[MANIFEST_LIMIT];
         record_path(store, id, 1, directory);
         if (mkdir(directory, 0700) != 0) {
             return errno;
         }
         snprintf(path, sizeof(path), "%s/manifest.json", directory);
         size_t manifest_size = render_manifest(&expected, manifest);
-        error = write_file(path, manifest, manifest_size);
+        error = check_guard(guard, context);
+        if (!error) {
+            error = write_file(path, manifest, manifest_size);
+        }
         if (error) {
             return error;
         }
         snprintf(path, sizeof(path), "%s/note.md", directory);
-        error = write_file(path, data, size);
+        error = check_guard(guard, context);
+        if (!error) {
+            error = write_file(path, payload->note, payload->size);
+        }
         if (error) {
             return error;
         }
-        error = verify(store, id, 1, record);
+        if (store->has_provenance) {
+            snprintf(path, sizeof(path), "%s/provenance.json", directory);
+            error = check_guard(guard, context);
+            if (!error) {
+                error = write_file(path, payload->provenance, payload->provenance_size);
+            }
+            if (error) {
+                return error;
+            }
+        }
+        error = check_guard(guard, context);
+        if (!error) {
+            error = verify(store, id, 1, record);
+        }
         if (error) {
             return error;
         }
@@ -253,8 +359,15 @@ int store_save(record_store_t *store, const char *id, const void *data, size_t s
         return error;
     }
 
-    error = promote(store, id);
-    return error ? error : verify(store, id, 0, record);
+    return finish_pending(store, id, guard, context, record);
+}
+
+int store_save(record_store_t *store, const char *id, const void *data, size_t size,
+               store_space_t space, store_guard_t guard, void *context,
+               store_record_t *record, int *replayed)
+{
+    const store_payload_t payload = {.note = data, .size = size};
+    return store_save_bundle(store, id, &payload, space, guard, context, record, replayed);
 }
 
 static int entry_id(const char *name, const char *suffix, char *id)
@@ -272,14 +385,17 @@ int store_recover(record_store_t *store, store_guard_t guard, void *context,
                   unsigned *recovered, unsigned *retained)
 {
     *recovered = *retained = 0;
+    int error = check_guard(guard, context);
+    if (error) {
+        return error;
+    }
     DIR *directory = opendir(store->records);
     if (!directory) {
         return errno;
     }
 
-    int error = 0;
     for (unsigned scanned = 0; ; ++scanned) {
-        if ((error = guard(context)) != 0 || scanned == RECOVERY_SCAN_LIMIT) {
+        if ((error = check_guard(guard, context)) != 0 || scanned == RECOVERY_SCAN_LIMIT) {
             if (!error) {
                 error = EAGAIN;
             }
@@ -297,10 +413,14 @@ int store_recover(record_store_t *store, store_guard_t guard, void *context,
         }
         store_record_t record;
         int pending_error = verify(store, id, 1, &record);
-        if (!pending_error) {
-            pending_error = promote(store, id);
+        if (pending_error == EILSEQ) {
+            ++*retained;
+            continue;
         }
-        if (pending_error == EILSEQ || pending_error == EEXIST) {
+        if (!pending_error) {
+            pending_error = finish_pending(store, id, guard, context, &record);
+        }
+        if (pending_error == EEXIST) {
             ++*retained;
         } else if (pending_error) {
             error = pending_error;
@@ -327,9 +447,22 @@ int store_read(record_store_t *store, const char *id, store_record_t *record,
     return error ? error : sink(store->scratch, record->size, context);
 }
 
+int store_read_provenance(record_store_t *store, const char *id, store_record_t *record,
+                          store_sink_t sink, void *context)
+{
+    if (!store->has_provenance || !store_valid_id(id) || !sink) {
+        return EINVAL;
+    }
+    int error = verify(store, id, 0, record);
+    return error ? error : sink(store->provenance, record->provenance_size, context);
+}
+
 int store_export(record_store_t *store, unsigned offset, store_sink_t sink, store_guard_t guard,
                  void *context, unsigned *next, int *more)
 {
+    if (store->has_provenance) {
+        return ENOTSUP;
+    }
     if (!sink || offset > UINT_MAX - STORE_EXPORT_PAGE) {
         return EINVAL;
     }
@@ -380,6 +513,91 @@ int store_export(record_store_t *store, unsigned offset, store_sink_t sink, stor
         }
         if (!error) {
             ++*next;
+        }
+    }
+    if (closedir(directory) != 0 && !error) {
+        error = errno;
+    }
+    return error;
+}
+
+static unsigned char fold_ascii(unsigned char byte)
+{
+    return byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte;
+}
+
+int store_valid_keyword(const char *word)
+{
+    if (!word) {
+        return 0;
+    }
+    size_t length = strnlen(word, STORE_ID_LENGTH + 1);
+    return length && length <= STORE_ID_LENGTH &&
+           strspn(word, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == length;
+}
+
+static int contains_word(const unsigned char *bytes, size_t length, const char *keyword)
+{
+    size_t count = strlen(keyword);
+    for (size_t i = 0; i + count <= length; ++i) {
+        size_t j = 0;
+        while (j < count && fold_ascii(bytes[i + j]) == fold_ascii((unsigned char)keyword[j])) {
+            ++j;
+        }
+        if (j == count) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int store_find_keyword(record_store_t *store, const char *keyword, unsigned offset,
+                       store_match_t match, store_guard_t guard, void *context,
+                       unsigned *next, int *more)
+{
+    if (!store_valid_keyword(keyword) || !match || offset > UINT_MAX - STORE_SEARCH_SCAN) {
+        return EINVAL;
+    }
+    *next = offset;
+    *more = 0;
+    DIR *directory = opendir(store->records);
+    if (!directory) {
+        return errno;
+    }
+
+    int error = 0;
+    unsigned skipped = 0, hits = 0;
+    while ((error = check_guard(guard, context)) == 0) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (!entry) {
+            error = errno;
+            break;
+        }
+        if (skipped < offset) {
+            ++skipped;
+            continue;
+        }
+        if (*next - offset == STORE_SEARCH_SCAN || hits == STORE_SEARCH_HITS) {
+            *more = 1;
+            break;
+        }
+        ++*next;
+        char id[STORE_ID_LENGTH + 1];
+        if (!entry_id(entry->d_name, "", id)) {
+            continue;
+        }
+        store_record_t record;
+        error = verify(store, id, 0, &record);
+        if (error) {
+            break;
+        }
+        if (contains_word(store->scratch, record.size, keyword)) {
+            error = match(&record, context);
+            if (error) {
+                break;
+            }
+            ++hits;
         }
     }
     if (closedir(directory) != 0 && !error) {

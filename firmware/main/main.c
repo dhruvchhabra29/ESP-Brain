@@ -12,6 +12,25 @@ static void submit_line(const char *line)
     esp_err_t result;
     if (strcmp(line, "status") == 0) {
         result = usb_storage_submit(STORAGE_STATUS, NULL, 0);
+    } else if (strcmp(line, "mount") == 0) {
+        result = usb_storage_submit(STORAGE_MOUNT, NULL, 0);
+    } else if (strcmp(line, "inbox-demo") == 0) {
+        result = usb_storage_submit(STORAGE_INBOX_DEMO, NULL, 0);
+    } else if (strncmp(line, "inbox-read ", 11) == 0) {
+        result = usb_storage_submit(STORAGE_INBOX_READ, line + 11, 0);
+    } else if (strncmp(line, "inbox-meta ", 11) == 0) {
+        result = usb_storage_submit(STORAGE_INBOX_PROVENANCE, line + 11, 0);
+    } else if (strncmp(line, "inbox-find ", 11) == 0) {
+        const char *term = line + 11;
+        unsigned long offset = 0;
+        const char *separator = strchr(term, ' ');
+        if (separator && separator != term &&
+            strspn(term, "0123456789") == (size_t)(separator - term)) {
+            offset = strtoul(term, NULL, 10);
+            term = separator + 1;
+        }
+        result = offset <= UINT_MAX - STORE_SEARCH_SCAN
+            ? usb_storage_submit(STORAGE_INBOX_FIND, term, offset) : ESP_ERR_INVALID_ARG;
     } else if (strcmp(line, "eject") == 0) {
         result = usb_storage_submit(STORAGE_EJECT, NULL, 0);
     } else if (strcmp(line, "save-demo") == 0) {
@@ -28,7 +47,8 @@ static void submit_line(const char *line)
         result = offset <= UINT_MAX - STORE_EXPORT_PAGE ? usb_storage_submit(STORAGE_EXPORT, NULL, offset)
                                 : ESP_ERR_INVALID_ARG;
     } else {
-        puts("Commands: status, save-demo [id], read <id>, export [offset], eject");
+        puts("Commands: status, mount, eject, save-demo [id], read <id>, export [offset], "
+             "inbox-demo, inbox-read <id>, inbox-meta <id>, inbox-find [offset] <word>");
         return;
     }
 

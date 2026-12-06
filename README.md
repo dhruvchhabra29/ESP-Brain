@@ -10,9 +10,9 @@ enforce access, and retrieve context while the original computer is off.
 
 > **Current status:** The USB storage bench is built and verified on hardware.
 > It supports synthetic notes, checksum verification, export, safe eject,
-> and RGB storage states over a UART bench interface. The knowledge engine,
-> NVIDIA integration, network API, and dashboard are planned. Use synthetic
-> data on a spare, backed-up drive.
+> and RGB storage states over a UART bench interface. The M2 build adds a
+> versioned raw inbox and offline keyword search, verified on the bench
+> with software unmount and remount. Use synthetic data on a spare, backed-up drive.
 
 ## Architecture
 
@@ -86,7 +86,7 @@ measured against both a manual USB workflow and a software-only baseline.
 |---|---|
 | M0 Architecture migration | Revised architecture and verification baseline documented |
 | M1 Reliable persistent storage | FAT32 synthetic save, replay, reboot readback, independent checksum, safe eject, reconnect and export verified. Physical low space, sudden removal, and RGB color verification remain open. |
-| M2 Knowledge vault and offline engine | Planned |
+| M2 Knowledge vault and offline engine | Raw inbox, provenance validation and bounded keyword search implemented. Wiki revisions and indexing remain planned. |
 | M3 Context compiler and memory firewall | Planned |
 | M4 NVIDIA NIM integration | Planned |
 | M5 Autonomous BrainKeeper | Planned |
@@ -146,7 +146,7 @@ Set the pin to `-1` to disable the indicator.
 | Color | ESP32 storage state |
 |---|---|
 | White | Starting the USB storage service |
-| Blue | Waiting for a drive or disconnected |
+| Blue | No filesystem mounted. UART distinguishes `DISCONNECTED` from `UNMOUNTED`. |
 | Cyan | Detecting the USB mass-storage device |
 | Amber | Mounting the existing FAT volume and checking for incomplete saves |
 | Green | Drive mounted and ready for storage requests |
@@ -168,7 +168,12 @@ Wait for `READY` and send these newline-terminated commands over UART:
 | `save-demo <id>` | Retry with the same ID. An identical committed record returns `REPLAY`. |
 | `read <id>` | Verify and stream up to 8 KiB of exact note bytes, then return the ID, SHA-256 and size. |
 | `export [offset]` | Stream up to eight verified records, starting at offset zero. |
-| `eject` | Finish the active operation, invalidate queued work for this mount and unmount. Remove the drive after `EJECTED safe to remove`. |
+| `eject` | Finish the active operation, invalidate queued work, and unmount. Wait for `EJECTED safe to remove`. |
+| `mount` | Remount an attached drive after eject. Wait for `MOUNTED` before sending storage commands. |
+| `inbox-demo` | Submit a synthetic project report. A second submission returns `INBOX_REPLAY` and the same ID. |
+| `inbox-read <id>` | Verify and stream the original inbox source bytes. |
+| `inbox-meta <id>` | Verify and stream the inbox provenance JSON. |
+| `inbox-find [offset] <word>` | Search verified inbox source bytes offline and return matching IDs and hashes. |
 
 The [hardware persistence test](tests/hardware/usb_persistence.py) takes the
 actual UART port via `--port` in an ESP-IDF Python environment. It writes one
@@ -216,6 +221,33 @@ Bench verification on the AYWHP YY1-0163 covered a synthetic FAT32 save,
 idempotent replay, reboot readback, safe eject, and independent SHA-256
 verification on macOS. The low-space threshold and corruption handling are
 covered by host tests.
+
+### Raw contribution format
+
+Inbox entries live under `esp-brain/v2/raw/inbox/<id>/`. Each directory contains
+`note.md` with the original bytes, `provenance.json` with metadata schema 1, and
+`manifest.json` with storage schema 2, byte counts, and SHA-256 for both files.
+The worker verifies and commits all three together using the pending-directory
+journal. The original `v1/records` paths and export format remain readable.
+
+The inbox keys retries by project, contributor, and stable source ID. An
+identical report replays. Modified content or metadata under the same key
+returns a conflict. Each identifier is at most 48 lowercase ASCII letters,
+digits, underscores or hyphens. Titles are UTF-8 up to 120 bytes. The source
+limit is 8 KiB. Supplied creation dates use UTC timestamps, evidence dates use
+calendar dates, and missing timestamps are represented as JSON null. The bench
+marks contributed evidence as reported. The typed save API is currently
+exercised by synthetic commands and host fixtures. The
+[hardware inbox test](tests/hardware/inbox_remount.py) takes the UART port
+via `--port` and reruns the search and software remount sequence while the
+spare drive stays connected.
+
+`inbox-find` accepts one ASCII search term of up to 32 characters and performs
+case-insensitive substring matching against verified source bytes. Each page
+examines up to 32 new directory entries and emits up to eight matches. If the footer
+says `more=1`, pass its `next` value as the offset while keeping the collection
+unchanged. Existing `export` covers the M1 record collection. Inbox-wide export,
+indexed search, rich filters, and derived wiki revisions are later work.
 
 ## Contributing
 

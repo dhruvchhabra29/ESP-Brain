@@ -1,3 +1,4 @@
+#include "contribution.h"
 #include "record_store.h"
 
 #include <assert.h>
@@ -48,21 +49,169 @@ static void create_file(const char *path, const char *contents)
     assert(fclose(file) == 0);
 }
 
+static int ample_space(uint64_t *available, void *context)
+{
+    (void)context;
+    *available = 1024 * 1024;
+    return 0;
+}
+
+static int interrupt_when_present(void *context)
+{
+    struct stat entry;
+    return stat(context, &entry) == 0 ? ENODEV : 0;
+}
+
+static void test_interrupted_saves(const char *mount)
+{
+    static const char during_stage[] = "22222222222222222222222222222222";
+    static const char before_commit[] = "33333333333333333333333333333333";
+    static const char after_commit[] = "44444444444444444444444444444444";
+    char staging[160], marker[160];
+    snprintf(staging, sizeof(staging), "%s/faults", mount);
+    assert(mkdir(staging, 0700) == 0);
+    assert(store_open(&store, staging) == 0);
+
+    snprintf(marker, sizeof(marker), "%s/%s.pending/manifest.json", store.records, during_stage);
+    assert(store_save(&store, during_stage, note, 3, ample_space, interrupt_when_present,
+                      marker, &record, &replayed) == ENODEV);
+    struct stat entry;
+    assert(stat(marker, &entry) == 0);
+    snprintf(marker, sizeof(marker), "%s/%s.pending/note.md", store.records, during_stage);
+    assert(stat(marker, &entry) == -1 && errno == ENOENT);
+
+    snprintf(marker, sizeof(marker), "%s/%s.pending/note.md", store.records, before_commit);
+    assert(store_save(&store, before_commit, note, 3, ample_space, interrupt_when_present,
+                      marker, &record, &replayed) == ENODEV);
+    output_t output = {0};
+    assert(store_read(&store, before_commit, &record, collect, &output) == ENOENT);
+    assert(store_save(&store, before_commit, note, 3, ample_space, NULL, NULL,
+                      &record, &replayed) == 0);
+    assert(replayed && strcmp(record.sha256, sha) == 0);
+
+    snprintf(marker, sizeof(marker), "%s/%s", store.records, after_commit);
+    assert(store_save(&store, after_commit, note, 3, ample_space, interrupt_when_present,
+                      marker, &record, &replayed) == ENODEV);
+    assert(store_save(&store, after_commit, note, 3, ample_space, NULL, NULL,
+                      &record, &replayed) == 0);
+    assert(replayed && strcmp(record.sha256, sha) == 0);
+    assert(store_read(&store, after_commit, &record, collect, &output) == 0);
+    assert(output.length == 3 && memcmp(output.bytes, note, 3) == 0);
+}
+
+typedef struct {
+    char ids[STORE_SEARCH_HITS + 1][STORE_ID_LENGTH + 1];
+    unsigned count;
+} hits_t;
+
+static int collect_match(const store_record_t *item, void *context)
+{
+    hits_t *hits = context;
+    assert(hits->count < STORE_SEARCH_HITS + 1);
+    for (unsigned i = 0; i < hits->count; ++i) {
+        assert(strcmp(item->id, hits->ids[i]) != 0);
+    }
+    strcpy(hits->ids[hits->count++], item->id);
+    return 0;
+}
+
+static void test_keyword(contribution_t report)
+{
+    static const char body[] = "Synthetic StOrAgE test";
+    report.source = body;
+    report.source_size = sizeof(body) - 1;
+    char source[24];
+    report.source_id = source;
+    for (unsigned i = 0; i <= STORE_SEARCH_HITS; ++i) {
+        snprintf(source, sizeof(source), "search-%02u", i);
+        assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
+    }
+
+    hits_t hits = {0};
+    unsigned next;
+    int more;
+    assert(store_find_keyword(&store, "storage", 0, collect_match, NULL, &hits, &next, &more) == 0);
+    assert(hits.count == STORE_SEARCH_HITS && more);
+    assert(store_find_keyword(&store, "storage", next, collect_match, NULL, &hits, &next, &more) == 0);
+    assert(hits.count == STORE_SEARCH_HITS + 1 && !more);
+    hits.count = 0;
+    assert(store_find_keyword(&store, "absent", 0, collect_match, NULL, &hits, &next, &more) == 0);
+    assert(hits.count == 0 && !more);
+    assert(store_find_keyword(&store, "../invalid", 0, collect_match, NULL, &hits, &next, &more) == EINVAL);
+}
+
+static void test_inbox(const char *mount)
+{
+    static const unsigned char exact[] = {'x', '\r', '\n', 0, 0xff};
+    static const char title[] = "Synthetic \"title\" and caf\xc3\xa9";
+    contribution_t report = {
+        .project_id = "demo-project", .contributor = "test-client", .source_id = "report-01",
+        .title = title, .created_at = "2024-02-29T12:00:00Z", .evidence_date = "2024-02-28",
+        .source = exact, .source_size = sizeof(exact),
+    };
+    assert(store_open_inbox(&store, mount) == 0);
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
+    assert(!replayed && record.size == sizeof(exact) && record.provenance_size > 0);
+    char saved_id[STORE_ID_LENGTH + 1];
+    strcpy(saved_id, record.id);
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
+    assert(replayed && strcmp(saved_id, record.id) == 0);
+
+    output_t output = {0};
+    assert(store_open(&store, mount) == 0);
+    assert(store_read(&store, saved_id, &record, collect, &output) == ENOENT);
+    assert(store_open_inbox(&store, mount) == 0);
+    assert(store_read(&store, saved_id, &record, collect, &output) == 0);
+    assert(output.length == sizeof(exact) && memcmp(output.bytes, exact, sizeof(exact)) == 0);
+    output.length = 0;
+    assert(store_read_provenance(&store, saved_id, &record, collect, &output) == 0);
+    assert(strstr(output.bytes, "\"verification_state\":\"reported\""));
+    assert(strstr(output.bytes, "\"ingested_at\":null"));
+    assert(strstr(output.bytes, "Synthetic \\\"title\\\" and caf\xc3\xa9"));
+
+    test_keyword(report);
+    report.title = "Changed metadata";
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == EEXIST);
+    report.title = "\xed\xa0\x80"; // UTF-8 surrogate, which JSON text must reject.
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == EINVAL);
+    report.title = title;
+    report.created_at = "2025-02-29T12:00:00Z";
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == EINVAL);
+    report.created_at = NULL;
+    report.source_id = "../escape";
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == EINVAL);
+
+    char committed[160], pending[160], path[180];
+    snprintf(committed, sizeof(committed), "%s/%s", store.records, saved_id);
+    snprintf(pending, sizeof(pending), "%s/%s.pending", store.records, saved_id);
+    assert(rename(committed, pending) == 0);
+    unsigned recovered, retained;
+    int stop = 0;
+    assert(store_recover(&store, guard, &stop, &recovered, &retained) == 0);
+    assert(recovered == 1 && retained == 0);
+    snprintf(path, sizeof(path), "%s/provenance.json", committed);
+    create_file(path, "{}");
+    output.length = 0;
+    assert(store_read(&store, saved_id, &record, collect, &output) == EILSEQ);
+    assert(store_read_provenance(&store, saved_id, &record, collect, &output) == EILSEQ);
+    assert(output.length == 0);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     uint64_t free_bytes = STORE_HEADROOM;
     assert(store_open(&store, argv[1]) == 0);
-    assert(store_save(&store, id, note, 3, space, &free_bytes, &record, &replayed) == ENOSPC);
+    assert(store_save(&store, id, note, 3, space, NULL, &free_bytes, &record, &replayed) == ENOSPC);
     assert(store_read(&store, id, &record, collect, NULL) == ENOENT);
     free_bytes = 1024 * 1024;
-    assert(store_save(&store, "../bad", note, 3, space, &free_bytes, &record, &replayed) == EINVAL);
-    assert(store_save(&store, id, note, STORE_NOTE_LIMIT + 1, space, &free_bytes, &record, &replayed) == EINVAL);
-    assert(store_save(&store, id, note, 3, space, &free_bytes, &record, &replayed) == 0);
+    assert(store_save(&store, "../bad", note, 3, space, NULL, &free_bytes, &record, &replayed) == EINVAL);
+    assert(store_save(&store, id, note, STORE_NOTE_LIMIT + 1, space, NULL, &free_bytes, &record, &replayed) == EINVAL);
+    assert(store_save(&store, id, note, 3, space, NULL, &free_bytes, &record, &replayed) == 0);
     assert(!replayed && record.size == 3 && strcmp(record.sha256, sha) == 0);
-    assert(store_save(&store, id, note, 3, space, &free_bytes, &record, &replayed) == 0);
+    assert(store_save(&store, id, note, 3, space, NULL, &free_bytes, &record, &replayed) == 0);
     assert(replayed);
-    assert(store_save(&store, id, "bad", 3, space, &free_bytes, &record, &replayed) == EEXIST);
+    assert(store_save(&store, id, "bad", 3, space, NULL, &free_bytes, &record, &replayed) == EEXIST);
 
     memset(&store, 0, sizeof(store));
     assert(store_open(&store, argv[1]) == 0);
@@ -85,7 +234,7 @@ int main(int argc, char **argv)
     stop = 0;
     assert(store_recover(&store, guard, &stop, &recovered, &retained) == 0);
     assert(recovered == 1 && retained >= 1);
-    assert(store_save(&store, partial_id, note, 3, space, &free_bytes, &record, &replayed) == EILSEQ);
+    assert(store_save(&store, partial_id, note, 3, space, NULL, &free_bytes, &record, &replayed) == EILSEQ);
     struct stat evidence;
     assert(stat(path, &evidence) == 0 && evidence.st_size == 13);
 
@@ -98,7 +247,7 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < STORE_EXPORT_PAGE; ++i) {
         char key[STORE_ID_LENGTH + 1];
         snprintf(key, sizeof(key), "%032x", i + 1);
-        assert(store_save(&store, key, note, 3, space, &free_bytes, &record, &replayed) == 0);
+        assert(store_save(&store, key, note, 3, space, NULL, &free_bytes, &record, &replayed) == 0);
     }
     output.length = 0;
     assert(store_export(&store, 0, collect, NULL, &output, &next, &more) == 0);
@@ -112,6 +261,8 @@ int main(int argc, char **argv)
     output.length = 0;
     assert(store_read(&store, id, &record, collect, &output) == EILSEQ);
     assert(output.length == 0);
-    assert(store_save(&store, id, note, 3, space, &free_bytes, &record, &replayed) == EILSEQ);
-    puts("record_store: SHA-256, readback, retry, recovery, export, corruption, and headroom passed");
+    assert(store_save(&store, id, note, 3, space, NULL, &free_bytes, &record, &replayed) == EILSEQ);
+    test_interrupted_saves(argv[1]);
+    test_inbox(argv[1]);
+    puts("record_store: SHA-256, readback, retry, recovery, export, corruption, headroom, interrupted saves, and v2 contribution tests passed");
 }
