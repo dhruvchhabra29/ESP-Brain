@@ -1,0 +1,17 @@
+ESP Brain
+Copyright 2026 Dhruv Chhabra
+
+This project is an independent project and is not affiliated with, endorsed by,
+or sponsored by Espressif, NVIDIA, WireGuard, the llama.cpp or Ollama projects,
+or the Model Context Protocol project.
+
+Project inspiration and references acknowledged in the README include the
+Pi Brain Runbook — General and Andrej Karpathy's LLM Wiki pattern.
+
+Third-party software, libraries, tools, firmware components, model services,
+and documentation referenced by or used with ESP Brain are the property of
+their respective authors and are governed by their own licenses and terms.
+This NOTICE does not relicense third-party materials or imply that they are
+distributed as part of ESP Brain.
+
+SPDX-License-Identifier: Apache-2.0
