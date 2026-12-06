@@ -6,7 +6,7 @@ A portable, self-hosted AI memory appliance built around the **ESP32-S3 N16R8** 
 
 ![Status](https://img.shields.io/badge/status-early%20prototype-orange) ![Platform](https://img.shields.io/badge/platform-ESP32--S3-blue) ![Framework](https://img.shields.io/badge/framework-ESP--IDF-red) ![Storage](https://img.shields.io/badge/storage-USB%20FAT32-green)
 
-> **Development status:** Early prototype. The repository contains a minimal ESP32-S3 build baseline. USB host and Wi-Fi integration, secure remote access, search, AI integrations and the dashboard are planned. Do not store sensitive or irreplaceable data in the current prototype.
+> **Development status:** Early prototype. The firmware provides a USB storage bench over UART. Wi-Fi, secure remote access, search, AI integrations and the dashboard are planned. Do not store sensitive or irreplaceable data in the current prototype.
 
 ## Table of contents
 
@@ -124,7 +124,7 @@ USB_DRIVE/
     └── database/            # Rebuildable search indexes (planned)
 ```
 
-This layout is proposed for the storage and memory service.
+This layout is proposed for the memory service. The M1 bench record layout is described below.
 
 ### Memory lifecycle
 
@@ -171,19 +171,109 @@ idf.py -C firmware set-target esp32s3
 idf.py -C firmware build
 ```
 
-The [Firmware workflow](.github/workflows/firmware.yml) runs the same target build
-using Espressif's versioned container. The firmware entry point logs a startup
-message. The repository currently has no host test suite.
+The [Firmware workflow](.github/workflows/firmware.yml) builds the target with
+Espressif's versioned container and runs the record store's host tests. On macOS,
+use the Xcode Command Line Tools. On Linux, install a C compiler and OpenSSL
+development headers. From the repository root:
 
-### Upstream integration references
+```bash
+sh tests/host/run.sh
+```
 
-Use the ESP-IDF v5.5.6
-[USB mass storage host example](https://github.com/espressif/esp-idf/tree/v5.5.6/examples/peripherals/usb/host/msc)
-and [Wi-Fi station example](https://github.com/espressif/esp-idf/tree/v5.5.6/examples/wifi/getting_started/station).
-The MSC example manifest requests `usb_host_msc: ^1.1.1`. Pin the resolved
-component when integrating it. The build baseline uses SDK components only.
-Confirm the exact board, its schematic, UART and native OTG connectors, USB host
-power and spare-drive compatibility before running USB hardware tests.
+### Bench storage over UART
+
+The firmware uses Espressif's USB MSC host component, pinned to 1.1.1 in
+[dependencies.lock](firmware/dependencies.lock). It expects an ESP32-S3 N16R8
+and one directly attached, compatible USB mass-storage device. Use a separate
+UART data connection at 115200 baud and a board-approved native OTG host power
+setup. Use a spare, backed-up FAT32 drive. Flash the ESP32 with the drive
+disconnected, then attach the drive after boot. Firmware mounts existing FAT
+volumes with formatting disabled.
+
+### RGB storage indicator
+
+The onboard RGB LED defaults to GPIO48, the typical pin listed in the
+[AYWHP YY1-0163 board guide](https://manuals.plus/asin/B0DG8L1YW9).
+For another board revision, set the documented LED pin in
+`idf.py -C firmware menuconfig` → **ESP Brain storage status LED**.
+Set the pin to `-1` to disable the indicator.
+
+| Color | ESP32 storage state |
+|---|---|
+| White | Starting the USB storage service |
+| Blue | Waiting for a drive or disconnected |
+| Cyan | Detecting the USB mass-storage device |
+| Amber | Mounting the existing FAT volume and checking for incomplete saves |
+| Green | Drive mounted and ready for storage requests |
+| Purple | Ejecting the drive |
+| Red | Storage startup, mount, recovery, or unmount error |
+
+Cyan, amber, and purple can be brief. Wait for `EJECTED safe to remove` over
+UART before unplugging a mounted drive. UART also reports individual command
+errors such as low space or an invalid ID.
+
+### UART commands
+
+Wait for `READY` and send these newline-terminated commands over UART:
+
+| Command | Result |
+|---|---|
+| `status` | Report the USB storage state. |
+| `save-demo` | Save a fixed synthetic Markdown note under a generated 128-bit hexadecimal ID. |
+| `save-demo <id>` | Retry with the same ID. An identical committed record returns `REPLAY`. |
+| `read <id>` | Verify and stream up to 8 KiB of exact note bytes, then return the ID, SHA-256 and size. |
+| `export [offset]` | Stream up to eight verified records, starting at offset zero. |
+| `eject` | Finish the active operation, invalidate queued work for this mount and unmount. Remove the drive after `EJECTED safe to remove`. |
+
+The [hardware persistence test](tests/hardware/usb_persistence.py) takes the
+actual UART port via `--port` in an ESP-IDF Python environment. It writes one
+synthetic record, replays the save, verifies the exact bytes after a reboot,
+and ejects.
+
+Save prints `REQUEST <id>` before writing. Retain this ID for retries if the
+connection drops. New IDs contain 32 lowercase hexadecimal characters. The
+16-character IDs from the historical starter require an offline migration
+that assigns new IDs and verifies exact bytes before reimporting.
+
+The export starts with `ESP-BRAIN-EXPORT 1` followed by LF. Each record is a
+single JSON manifest line, exactly the declared number of note bytes, and
+one LF delimiter. Continue with the offset in `EXPORT next=N more=1` while
+the collection stays fixed. An error or missing success footer means the
+page is incomplete. Use a serial capture that preserves raw bytes. The UART
+console is for synthetic bench data.
+
+### Record layout and recovery
+
+Each committed record is stored at
+`esp-brain/v1/records/<id>/` with these two files:
+
+- `note.md` holds the exact bytes.
+- `manifest.json` holds schema version 1, the ID, byte count, and SHA-256.
+
+The worker writes both files in a sibling `<id>.pending` directory. It checks
+write, flush, file sync, and close, then reads back the pair before renaming
+the directory. It acknowledges the save after verifying the committed pair.
+Mount-time recovery promotes complete matching pending pairs and preserves
+incomplete or conflicting copies for offline inspection. The mount scan
+checks up to 4096 directory entries. A retry can also recover a complete
+pending pair by ID. Reads and exports verify each manifest against the exact
+note bytes before emitting those bytes.
+
+FAT metadata updates and USB drive caches limit power-loss guarantees. ESP-IDF
+checks file sync, and MSC host 1.1.1 reports its disk sync hook successful
+without issuing a separate command to flush the drive's internal cache.
+An interrupted rename can leave a pending pair, a committed pair, both names,
+or filesystem damage. Keep independent backups as the project progresses.
+Saves reserve 256 KiB plus an allocation allowance and reject insufficient
+space before creating a pending record.
+
+Bench verification on the AYWHP YY1-0163 covered a synthetic FAT32 save,
+idempotent replay, reboot readback, safe eject, and independent SHA-256
+verification on macOS. The low-space threshold and corruption handling are
+covered by host tests.
+
+The bench stores no provider credentials. The manual persistent context saver,
+local network API and browser interface are part of M2.
 
 ## API reference
 
@@ -237,7 +327,7 @@ Plain Markdown on an unencrypted pen drive is readable by anyone with physical a
 | Milestone | Scope | Status |
 |---|---|---|
 | M0 | Repository discovery and reproducible ESP32-S3 build baseline | Build configured |
-| M1 | USB host, FAT32 and persistence tests | Planned |
+| M1 | USB host, FAT and durable record storage | FAT32 save and reboot readback verified |
 | M2 | Local Wi-Fi, dashboard, keyword search, wiki and persistent context saver | Planned |
 | M3 | Authentication, encryption, backups and deletion | Planned |
 | M4 | Direct hotspot and secure remote VPN access | Planned |

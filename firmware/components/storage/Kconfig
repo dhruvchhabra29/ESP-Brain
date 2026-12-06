@@ -1,0 +1,12 @@
+menu "ESP Brain storage status LED"
+
+    config ESP_BRAIN_STATUS_LED_GPIO
+        int "Addressable RGB LED GPIO (-1 disables)"
+        range -1 48
+        default 48
+        help
+            GPIO connected to the onboard addressable RGB LED.
+            The AYWHP YY1-0163 board guide lists GPIO48. Set this to
+            the documented LED pin for other boards, or -1 to disable.
+
+endmenu

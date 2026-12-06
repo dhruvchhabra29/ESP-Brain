@@ -23,3 +23,10 @@ jobs:
           idf.py --version
           idf.py set-target esp32s3
           idf.py build
+
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the record store
+        run: sh tests/host/run.sh

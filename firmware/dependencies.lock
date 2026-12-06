@@ -1,0 +1,34 @@
+dependencies:
+  espressif/led_strip:
+    component_hash: b578eb926d9f6402fd45398b53c9bd5d1b7a15c1b2974d25aa3088e6c79b0b4c
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 3.0.1
+  espressif/usb_host_msc:
+    component_hash: 1889c53e62c675bacc8b9cea5e7d8e1dc03b2216ad02b0223346a668c05e8d28
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4.1'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s2
+    - esp32s3
+    version: 1.1.1
+  idf:
+    source:
+      type: idf
+    version: 5.5.6
+direct_dependencies:
+- espressif/led_strip
+- espressif/usb_host_msc
+manifest_hash: 56d99a654c19289b5fb647e0df42c0c5a895e87a556c246e6ecc412ae95b3c4b
+target: esp32s3
+version: 2.0.0

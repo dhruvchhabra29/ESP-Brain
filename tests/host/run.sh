@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+set --
+if [ "$(uname -s)" != Darwin ]; then
+    set -- -lcrypto
+fi
+"${CC:-cc}" -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Werror \
+    -I firmware/components/storage/include \
+    firmware/components/storage/record_store.c tests/host/test_record_store.c \
+    "$@" -o "$scratch/record_store"
+"$scratch/record_store" "$scratch"
