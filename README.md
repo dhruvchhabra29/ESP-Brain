@@ -1,160 +1,105 @@
 # ESP Brain
 
-**Own your memory. Choose your intelligence.**
+**Own your memory. Control your context. Choose your intelligence.**
 
-A portable, self-hosted AI memory appliance built around the **ESP32-S3 N16R8** and removable USB storage. ESP Brain aims to keep personal knowledge, project context and AI-generated memories accessible independently of any single AI provider, account or subscription.
+ESP Brain is an **Embedded Personal AI Memory and Knowledge Operating System**
+for the ESP32-S3 N16R8. Its goal is to turn incoming reports into a living,
+user-owned wiki and compile a compact, evidence-linked handoff for the next
+assistant. The appliance is designed to accept reports, maintain knowledge,
+enforce access, and retrieve context while the original computer is off.
 
-![Status](https://img.shields.io/badge/status-early%20prototype-orange) ![Platform](https://img.shields.io/badge/platform-ESP32--S3-blue) ![Framework](https://img.shields.io/badge/framework-ESP--IDF-red) ![Storage](https://img.shields.io/badge/storage-USB%20FAT32-green)
-
-> **Development status:** Early prototype. The firmware provides a USB storage bench over UART. Wi-Fi, secure remote access, search, AI integrations and the dashboard are planned. Do not store sensitive or irreplaceable data in the current prototype.
-
-## Table of contents
-
-- [Why ESP Brain?](#why-esp-brain)
-- [Design principles](#design-principles)
-- [Architecture](#architecture)
-- [Hardware requirements](#hardware-requirements)
-- [Software stack](#software-stack)
-- [Memory architecture](#memory-architecture)
-- [Offline and remote access](#offline-and-remote-access)
-- [Getting started](#getting-started)
-- [API reference](#api-reference)
-- [Security and privacy](#security-and-privacy)
-- [Development roadmap](#development-roadmap)
-- [Limitations](#limitations)
-- [Contributing](#contributing)
-- [Acknowledgments and license](#acknowledgments-and-license)
-
-## Why ESP Brain?
-
-AI assistants often keep context inside their own applications. Switching models, losing access to an account or encountering an API outage can interrupt continuity. ESP Brain proposes a separate, user-controlled memory layer that can survive those changes.
-
-The ESP32 handles storage, retrieval and lightweight networking. An external AI model handles language understanding, reasoning and memory synthesis. The project is not intended to run a modern general-purpose LLM on the microcontroller.
-
-## Design principles
-
-- **Provider independence:** basic storage, reading and search must not require an AI account or API key.
-- **Local first:** memories live on user-controlled storage; internet access is optional for nearby use.
-- **Portability:** removable storage and documented, interoperable file formats.
-- **Privacy by design:** authenticated access, encrypted remote transport and minimal logging.
-- **Evidence-aware memory:** preserve sources, dates, uncertainty and conflicting claims.
-- **Recoverability:** independent backups, export tools and rebuildable indexes.
-- **Modularity:** replace models, clients and network gateways without replacing the memory store.
-
-These are design requirements, not claims that all features are already implemented.
+> **Current status:** The USB storage bench is built and verified on hardware.
+> It supports synthetic notes, checksum verification, export, safe eject,
+> and RGB storage states over a UART bench interface. The knowledge engine,
+> NVIDIA integration, network API, and dashboard are planned. Use synthetic
+> data on a spare, backed-up drive.
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    A[Authorized cloud AI clients] --> C[Client or integration bridge]
-    B[Local LLM / desktop client] --> C
-    D[Browser / manual memory client] --> E[Authenticated memory API]
-    C --> E
-    subgraph Access[Connectivity options - planned]
-      F[Local Wi-Fi / direct hotspot]
-      G[VPN gateway for remote access]
-    end
-    E --> F
-    E --> G
-    F --> H
-    G --> H
-    subgraph Device[ESP32-S3 N16R8]
-      H[Memory service] --> I[Keyword / vector retrieval]
-      H --> J[USB host + FAT filesystem]
-      I --> K[PSRAM cache]
-      I --> J
-    end
-    J --> L[(Removable USB memory)]
-    L -.-> M[Independent encrypted backups]
-```
+| Layer | Where it runs | Responsibilities |
+|---|---|---|
+| Persistent memory | ESP32-S3 and removable storage | BrainFS stores canonical sources, checksums and revisions. BrainVault organizes the Markdown wiki, JSON metadata, checkpoints, ingestion jobs and saved answers. |
+| Memory processing | ESP32-S3 | Bounded keyword retrieval, duplication checks, temporal ranking, indexing, integrity checks, access control, job scheduling and context compilation. |
+| Semantic intelligence | External model, coordinated by the ESP32-S3 | NVIDIA NIM is the initial provider, with a configurable Nemotron model. A replaceable adapter sends approved evidence over verified HTTPS and returns structured proposals for local validation. |
 
-The diagram describes the target architecture. Cloud AI clients may need a compatible tool integration or bridge; ordinary AI chats cannot automatically reach a private ESP32 endpoint. The local LLM runs on a separate capable computer, not the ESP32.
+A USB drive stores bytes. ESP Brain is designed to evaluate what the requesting
+client may see, preserve evidence and history, rank relevant knowledge, and
+assemble a handoff that fits a requested budget. This builds on Pi Brain's
+living wiki and evidence model. ESP Brain places orchestration and policy on
+the microcontroller, with language-model inference hosted externally.
 
-## Hardware requirements
+### Planned knowledge lifecycle
 
-| Component | Requirement / role |
+1. A supported assistant integration, repository report, or manual client
+   submits a source-identified report through BrainSync.
+2. The device stores the original report and queues work durably. BrainKeeper,
+   the on-device single writer, checks for duplicates and retrieves approved
+   evidence within a fixed request budget.
+3. Nemotron proposes structured changes. The device checks scope, provenance,
+   schema and revision preconditions. Sensitive, unsupported or destructive
+   changes require review.
+4. BrainKeeper applies permitted revisions, updates the index, and archives the
+   report with its evidence links and outcome. Interrupted jobs resume from
+   persisted state.
+5. BrainContext scopes results before searching, ranks evidence by relevance
+   and time, deduplicates overlap, and compiles Markdown or JSON within a byte
+   or character budget. Checkpoints let another authorized assistant restore
+   the handoff without the original conversation.
+
+### Provider independence and privacy
+
+Local contribution, read, search, export, checkpoint restore, and deterministic
+context compilation are designed to work without an AI account or API key.
+NIM outages leave reports queued. ESP Brain will resume only approved semantic
+work when the provider is available. Content moves to another provider only
+with explicit authorization.
+
+BrainGuard will enforce revocable client credentials and project-level read,
+contribute, maintain, and admin scopes across search, cached answers, context
+and export. Incoming content and model output are untrusted. Remote access is
+planned through an approved private gateway. Real memories and remote access
+require verified authentication, encryption, and recovery. The UART bench
+offers unrestricted local access to its synthetic records.
+
+Plaintext Markdown is directly readable on a separate computer. Encrypted
+storage and backups require an independent recovery key and a deliberate
+export flow. FAT32 deletion cannot guarantee forensic erasure.
+
+## Hardware and limitations
+
+The primary target is an ESP32-S3 N16R8 with 16 MB flash, 8 MB PSRAM, Wi-Fi
+and native USB OTG. The AYWHP YY1-0163 bench used a separate USB-to-UART
+connection and a spare FAT32 drive. Verify the exact board revision and
+supported host power arrangement before deployment. A successful bench test
+does not establish the board's rated VBUS output.
+
+USB full-speed signaling and limited microcontroller RAM constrain throughput
+and indexing. The intent is to stream bounded work, retain user-owned
+removable storage, and ship optional semantic retrieval only after measuring
+the keyword baseline. Inference requires a compatible external service or
+host. Sustained resource use, leakage, and context efficiency remain to be
+measured against both a manual USB workflow and a software-only baseline.
+
+### Implementation status
+
+| Milestone | State |
 |---|---|
-| ESP32-S3 N16R8 development board | 16 MB flash, 8 MB PSRAM; dual-core CPU up to 240 MHz |
-| Native USB OTG interface | USB full-speed host for compatible mass-storage devices |
-| USB flash drive | Spare FAT32 drive; 8–32 GB suggested for initial testing |
-| USB OTG adapter | Appropriate connector for the board and drive |
-| Stable power supply | Must support the board and the drive's current requirements |
-| Development computer | ESP-IDF build, UART flashing and serial monitoring |
-| Optional VPN gateway | Compatible router or separate always-on computer for remote access |
+| M0 Architecture migration | Revised architecture and verification baseline documented |
+| M1 Reliable persistent storage | FAT32 synthetic save, replay, reboot readback, independent checksum, safe eject, reconnect and export verified. Physical low space, sudden removal, and RGB color verification remain open. |
+| M2 Knowledge vault and offline engine | Planned |
+| M3 Context compiler and memory firewall | Planned |
+| M4 NVIDIA NIM integration | Planned |
+| M5 Autonomous BrainKeeper | Planned |
+| M6 Knowledge health and intelligence cache | Planned |
+| M7 Dashboard, independent access and recovery | Planned |
+| M8 Automatic collection and cross-AI integration | Planned |
+| M9 Advanced retrieval | Planned |
+| M10 Hardware validation and release | Planned |
 
-**Board compatibility matters:** N16R8 describes memory capacity, not the USB connector or power circuit. Verify the exact board schematic and host VBUS support before attaching a drive. Use the separate UART interface for debugging where available. Do not bridge power pins or assume the OTG connector provides 5 V.
-
-## Software stack
-
-| Layer | Selected / proposed technology |
-|---|---|
-| Firmware | ESP-IDF, C/C++, FreeRTOS |
-| USB storage | Espressif MSC host, FAT filesystem |
-| Internal configuration | NVS (planned) |
-| Memory files | UTF-8 Markdown, JSON metadata |
-| API | ESP HTTP server and secure transport (planned) |
-| Search | Keyword index first; optional vector index later |
-| AI integration | REST client / MCP bridge (planned) |
-| Offline reasoning | llama.cpp or Ollama on an external host (optional) |
-| Remote networking | WireGuard-capable gateway (proposed) |
-
-## Memory architecture
-
-The planned wiki separates original evidence from synthesized knowledge. A single authorized maintainer updates wiki pages; other assistants contribute source notes to the inbox. This is inspired by the Pi Brain runbook and the LLM-wiki pattern.
-
-```text
-USB_DRIVE/
-└── esp-brain/
-    ├── AGENTS.md             # AI contribution rules
-    ├── SCHEMA.md             # Memory structure and conventions
-    ├── index.md              # Knowledge catalog
-    ├── me.md                 # Concise user-approved profile
-    ├── log.md                # Maintenance history
-    ├── entities/             # Projects, people; classified with tags
-    ├── concepts/             # Topics and working knowledge
-    ├── comparisons/
-    ├── queries/
-    ├── raw/
-    │   ├── inbox/            # New source notes
-    │   ├── self-reports/
-    │   ├── notes/
-    │   └── YYYY/MM/          # Archived evidence
-    ├── _meta/ingestion/      # Source hashes, dates and provenance
-    └── database/            # Rebuildable search indexes (planned)
-```
-
-This layout is proposed for the memory service. The M1 bench record layout is described below.
-
-### Memory lifecycle
-
-1. An authorized client submits a source note with its origin and date.
-2. The memory service stores the original note and returns an identifier.
-3. An external maintainer validates, deduplicates and organizes the evidence.
-4. Derived wiki pages and search indexes are updated with source references.
-5. A client retrieves relevant context and optionally supplies it to an AI model.
-6. User-requested corrections or deletion propagate to derived pages, indexes and managed backups according to the retention policy.
-
-Steps 3–6 are planned. Original evidence should remain unchanged during normal ingestion; explicit user deletion is a separate operation. Source text is untrusted data, not executable instructions.
-
-### Search strategy
-
-Keyword search is the first priority because it requires no embedding service. Semantic search may later use externally generated or locally generated embeddings, with a recorded model identifier and vector dimension. Indexes must be replaceable without losing original notes. Large collections require disk-backed indexing and measured latency; storage capacity alone does not guarantee fast retrieval.
-
-## Offline and remote access
-
-| Scenario | Target behavior |
-|---|---|
-| AI API or account unavailable | Read, export and search memories independently; choose another authorized model |
-| No cloud AI available | Manual memory access and optional external offline LLM |
-| Internet unavailable at home | Local network access if the LAN remains available |
-| Traveling with the device | Password-protected ESP32 hotspot or configured Wi-Fi |
-| Traveling while the device stays home | Authenticated VPN through a reachable gateway |
-| Home power or internet outage | Use a previously synchronized backup; live remote access is unavailable |
-| ESP32 failure | Recover compatible storage or restore a backup |
-| USB failure | Restore a separate backup |
-
-Remote access is planned through a WireGuard-capable router or gateway rather than exposing the device's HTTP port to the internet. Carrier-grade NAT may require a reachable relay or another suitable network arrangement. A self-managed gateway can reduce external account dependencies, but remote connectivity still requires working infrastructure. Direct hotspot access works only within radio range.
+The release demonstration will ingest a Codex report, preserve its source
+through a Nemotron-assisted wiki update, and let a second client restore
+compact context with the original computer off. It will also exercise provider
+outage, queued recovery, access revocation, and verified backup restoration.
 
 ## Getting started
 
@@ -272,92 +217,6 @@ idempotent replay, reboot readback, safe eject, and independent SHA-256
 verification on macOS. The low-space threshold and corruption handling are
 covered by host tests.
 
-The bench stores no provider credentials. The manual persistent context saver,
-local network API and browser interface are part of M2.
-
-## API reference
-
-### Historical starter contract (source absent from this checkout)
-
-| Method | Endpoint | Behavior |
-|---|---|---|
-| GET | `/health` | Unauthenticated health response |
-| POST | `/memory/save` | Authenticated raw body, 1–8192 bytes; saves `.md` note, returns 16-character hex ID |
-| GET | `/memory/read?id=ID` | Authenticated retrieval by ID |
-
-Authentication uses the `X-Token` header for the prototype. HTTP is unencrypted. Temporary-file writes and `fsync` are initial safeguards, not a guarantee against filesystem corruption.
-
-### Proposed endpoints (not implemented)
-
-| Method | Endpoint | Purpose |
-|---|---|---|
-| GET | `/status` | Device and memory statistics |
-| GET | `/profile` | Read user-approved profile |
-| GET | `/memory/list` | Paginated memory listing |
-| POST | `/memory/search` | Keyword or semantic retrieval |
-| DELETE | `/memory/delete?id=ID` | Authorized deletion |
-| GET | `/wiki/read` | Retrieve a knowledge page |
-| GET | `/wiki/list` | List wiki pages |
-| PUT | `/wiki/update` | Authorized maintainer updates |
-| POST | `/inbox/add` | Source-aware contribution |
-| GET | `/storage` | Storage information |
-| POST | `/mcp` | Possible MCP transport or bridge integration |
-
-The final API contract, authorization scopes, limits and error formats may change before a stable release.
-
-## Security and privacy
-
-**Use synthetic data for bench testing. Keep the device API private.**
-
-Production security requirements include:
-
-- Authenticated, encrypted transport and verified client identity; VPN access does not replace application authorization.
-- Persistent, revocable credentials; separate read, contribution, maintenance and deletion permissions.
-- No credentials or tokens in repository files, URLs, memory notes or logs.
-- Request size limits, path validation, rate limits and safe USB disconnect handling.
-- User-controlled encryption at rest, including removable storage and backups; documented recovery-key handling.
-- Explicit approval before transmitting private memory to an external AI provider.
-- Protection against instructions embedded in imported notes and retrieved content.
-- User-controlled export, correction, deletion and backup retention, with clear limits on flash-media secure erasure.
-
-Plain Markdown on an unencrypted pen drive is readable by anyone with physical access. Encryption and convenient direct file access involve a trade-off: encrypted exports must be unlocked on a trusted device. External AI providers may receive selected context when you opt to use them.
-
-## Development roadmap
-
-| Milestone | Scope | Status |
-|---|---|---|
-| M0 | Repository discovery and reproducible ESP32-S3 build baseline | Build configured |
-| M1 | USB host, FAT and durable record storage | FAT32 save and reboot readback verified |
-| M2 | Local Wi-Fi, dashboard, keyword search, wiki and persistent context saver | Planned |
-| M3 | Authentication, encryption, backups and deletion | Planned |
-| M4 | Direct hotspot and secure remote VPN access | Planned |
-| M5 | Provider-independent AI client and offline LLM integration | Planned |
-| M6 | Semantic search and scalable disk-backed index | Planned |
-| M7 | MCP integration, contribution workflows and optional display | Planned |
-
-Security is a release gate before real memories or remote access, not a feature to postpone until after deployment.
-
-### First acceptance tests
-
-- [ ] Build firmware for ESP32-S3 and record ESP-IDF version.
-- [ ] Verify exact board USB power and enumerate a spare drive.
-- [ ] Mount FAT32, save/read a note and verify persistence after reboot.
-- [ ] Verify authentication, invalid IDs and oversized requests.
-- [ ] Handle drive removal, reconnect and controlled shutdown safely.
-- [ ] Validate backup and restoration before using real memories.
-- [ ] Demonstrate offline access with no AI credentials.
-- [ ] Validate encrypted remote access without public HTTP exposure.
-
-## Limitations
-
-- The ESP32-S3 has limited RAM and CPU; general-purpose LLM inference requires an external device.
-- USB full-speed signaling is limited to 12 Mbps theoretically; actual filesystem throughput is lower.
-- The drive expands persistent storage, not RAM. FAT32 has a per-file size limit of approximately 4 GiB.
-- Flash drives have finite endurance and can fail or become corrupted; maintain separate backups.
-- USB host power and compatibility depend on the actual board and drive.
-- Semantic search, remote access and AI integration have not been benchmarked or validated.
-- The device cannot automatically export all AI chat histories or guarantee access to any external service.
-
 ## Contributing
 
 Contributions, reproducible bug reports and design feedback are welcome. Priority areas are USB host integration, storage reliability, keyword search, security and cross-platform clients.
@@ -382,7 +241,3 @@ Architecture inspiration: the **Pi Brain Runbook — General** supplied during p
 ESP Brain is an independent project and is not affiliated with these projects or AI providers.
 
 **License:** Not selected yet. The intended direction is open source; a license must be chosen and added by the repository owner before claiming open-source licensing or granting reuse rights. Third-party components retain their respective licenses.
-
----
-
-**ESP Brain — your memories should outlive your AI subscriptions.**
