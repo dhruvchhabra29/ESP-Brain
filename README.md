@@ -251,18 +251,19 @@ indexed search, rich filters, and derived wiki revisions are later work.
 
 ## Contributing
 
-Contributions, reproducible bug reports and design feedback are welcome. Priority areas are USB host integration, storage reliability, keyword search, security and cross-platform clients.
+Contributions, reproducible bug reports and design feedback are welcome.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development expectations, testing
+guidance, pull-request requirements and contribution licensing.
 
-1. Fork the repository and create a feature branch.
-2. Keep changes focused and document hardware and ESP-IDF versions.
-3. Include reproducible tests or clearly identify untested code.
-4. Submit a pull request describing the change, limitations and test results.
+Never attach personal memories, tokens, Wi-Fi credentials or private logs to
+issues or pull requests. Report suspected security issues privately through
+GitHub's private vulnerability reporting feature if it is enabled for this
+repository. Do not publish exploitable security details in a public issue.
 
-Never attach personal memories, tokens, Wi-Fi credentials or private logs to issues or pull requests. Report suspected security issues privately through the repository owner's designated channel once configured.
+## Acknowledgments, notices and license
 
-## Acknowledgments and license
-
-Architecture inspiration: the **Pi Brain Runbook — General** supplied during project planning, and [Karpathy's LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f). Supporting technologies and references:
+Architecture inspiration: the **Pi Brain Runbook — General** supplied during
+project planning, and [Karpathy's LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f). Supporting technologies and references:
 
 - [Espressif ESP-IDF](https://github.com/espressif/esp-idf) and its USB MSC host example
 - [WireGuard](https://www.wireguard.com/)
@@ -270,6 +271,15 @@ Architecture inspiration: the **Pi Brain Runbook — General** supplied during p
 - [Ollama](https://github.com/ollama/ollama)
 - [Model Context Protocol](https://modelcontextprotocol.io/)
 
-ESP Brain is an independent project and is not affiliated with these projects or AI providers.
+ESP Brain is an independent project and is not affiliated with, endorsed by,
+or sponsored by these projects or AI providers. Their names are used only to
+identify the technologies and references.
 
-**License:** Not selected yet. The intended direction is open source; a license must be chosen and added by the repository owner before claiming open-source licensing or granting reuse rights. Third-party components retain their respective licenses.
+**Project license:** ESP Brain's original contributions are licensed under
+the [Apache License, Version 2.0](LICENSE). Copyright 2026 Dhruv Chhabra.
+See [NOTICE](NOTICE) for project attribution and third-party licensing notes.
+
+Third-party components, dependencies, tools, models, and services retain their
+respective licenses and terms. The Apache-2.0 license for this repository does
+not grant rights to third-party materials beyond the rights their own licenses
+provide.
