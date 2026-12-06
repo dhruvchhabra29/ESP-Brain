@@ -6,7 +6,7 @@ A portable, self-hosted AI memory appliance built around the **ESP32-S3 N16R8** 
 
 ![Status](https://img.shields.io/badge/status-early%20prototype-orange) ![Platform](https://img.shields.io/badge/platform-ESP32--S3-blue) ![Framework](https://img.shields.io/badge/framework-ESP--IDF-red) ![Storage](https://img.shields.io/badge/storage-USB%20FAT32-green)
 
-> **Development status:** Early prototype. The initial C memory API module exists but has not been compiled or hardware-tested. USB host and Wi-Fi integration, secure remote access, search, AI integrations and the dashboard are planned. Do not store sensitive or irreplaceable data in the current prototype.
+> **Development status:** Early prototype. The repository contains a minimal ESP32-S3 build baseline. USB host and Wi-Fi integration, secure remote access, search, AI integrations and the dashboard are planned. Do not store sensitive or irreplaceable data in the current prototype.
 
 ## Table of contents
 
@@ -93,7 +93,7 @@ The diagram describes the target architecture. Cloud AI clients may need a compa
 | USB storage | Espressif MSC host, FAT filesystem |
 | Internal configuration | NVS (planned) |
 | Memory files | UTF-8 Markdown, JSON metadata |
-| API | ESP HTTP server prototype; secure transport planned |
+| API | ESP HTTP server and secure transport (planned) |
 | Search | Keyword index first; optional vector index later |
 | AI integration | REST client / MCP bridge (planned) |
 | Offline reasoning | llama.cpp or Ollama on an external host (optional) |
@@ -116,7 +116,7 @@ USB_DRIVE/
     ├── comparisons/
     ├── queries/
     ├── raw/
-    │   ├── inbox/            # New source notes (prototype writes here)
+    │   ├── inbox/            # New source notes
     │   ├── self-reports/
     │   ├── notes/
     │   └── YYYY/MM/          # Archived evidence
@@ -124,7 +124,7 @@ USB_DRIVE/
     └── database/            # Rebuildable search indexes (planned)
 ```
 
-Only `esp-brain/raw/inbox/` is created by the current API module. The remaining layout is proposed.
+This layout is proposed for the storage and memory service.
 
 ### Memory lifecycle
 
@@ -158,52 +158,36 @@ Remote access is planned through a WireGuard-capable router or gateway rather th
 
 ## Getting started
 
-### 1. Obtain the starter module
+### Build baseline
 
-The initial source consists of `memory_api.c` and `memory_api.h`. This is **not a standalone ESP-IDF project**. Place the files in your working copy of the official MSC host example. Install ESP-IDF using the [official setup guide](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/get-started/index.html).
-
-### 2. Validate USB storage first
-
-Copy the USB MSC host example from your ESP-IDF release, or consult the [official example](https://github.com/espressif/esp-idf/tree/master/examples/peripherals/usb/host/msc). Follow its board-specific setup instructions. Back up the drive and use disposable test files.
-
-From the copied example, in an initialized ESP-IDF terminal:
+Use ESP-IDF **v5.5.6** (release commit `880a203ae603d08a94d06aa01e0d6761958e5e9e`)
+and its ESP32-S3 toolchain. Follow the
+[versioned setup guide](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/get-started/index.html).
+From the repository root in an initialized ESP-IDF shell:
 
 ```bash
-idf.py set-target esp32s3
-idf.py build
-idf.py -p YOUR_UART_PORT flash monitor
+idf.py --version
+idf.py -C firmware set-target esp32s3
+idf.py -C firmware build
 ```
 
-Replace `YOUR_UART_PORT` with the actual serial port. Confirm detection, mount, read/write, persistence and safe removal before integrating networking.
+The [Firmware workflow](.github/workflows/firmware.yml) runs the same target build
+using Espressif's versioned container. The firmware entry point logs a startup
+message. The repository currently has no host test suite.
 
-### 3. Integrate the memory API
+### Upstream integration references
 
-- Copy the two module files into the example's `main/` directory.
-- Add `memory_api.c` to the component's `SRCS` and include `esp_http_server` and `esp_hw_support` in its dependencies as appropriate.
-- Integrate Wi-Fi station initialization from the matching ESP-IDF release.
-- After storage is mounted and Wi-Fi is connected, call `memory_api_start(actual_mount_path)` using the mounted VFS path.
-- Stop the server using `memory_api_stop()` before unmounting, outside the USB event callback. Implement disconnect handling and disable the example's automatic demo unmount while serving requests.
-- Rebuild and test on an isolated trusted network.
-
-The integration code is not included yet. No successful build or hardware test is claimed.
-
-### 4. Test with dummy data
-
-The current module listens on port `8080`. It prints a temporary test token to serial on startup; the token changes whenever the service starts. Do not publish serial logs or credentials.
-
-```bash
-curl http://DEVICE_IP:8080/health
-curl -H 'X-Token: TEST_TOKEN' --data-binary '# Test memory' \
-  http://DEVICE_IP:8080/memory/save
-curl -H 'X-Token: TEST_TOKEN' \
-  'http://DEVICE_IP:8080/memory/read?id=RETURNED_ID'
-```
-
-Replace placeholders locally. Verify that missing credentials return `401`, malformed IDs return `400`, and a saved note survives reboot. Use the new token after restarting. Safely unmount before removing the drive.
+Use the ESP-IDF v5.5.6
+[USB mass storage host example](https://github.com/espressif/esp-idf/tree/v5.5.6/examples/peripherals/usb/host/msc)
+and [Wi-Fi station example](https://github.com/espressif/esp-idf/tree/v5.5.6/examples/wifi/getting_started/station).
+The MSC example manifest requests `usb_host_msc: ^1.1.1`. Pin the resolved
+component when integrating it. The build baseline uses SDK components only.
+Confirm the exact board, its schematic, UART and native OTG connectors, USB host
+power and spare-drive compatibility before running USB hardware tests.
 
 ## API reference
 
-### Present in the starter source (untested)
+### Historical starter contract (source absent from this checkout)
 
 | Method | Endpoint | Behavior |
 |---|---|---|
@@ -233,7 +217,7 @@ The final API contract, authorization scopes, limits and error formats may chang
 
 ## Security and privacy
 
-**Current prototype: disposable test data only. Never expose port 8080 directly to the internet.**
+**Use synthetic data for bench testing. Keep the device API private.**
 
 Production security requirements include:
 
@@ -252,9 +236,9 @@ Plain Markdown on an unencrypted pen drive is readable by anyone with physical a
 
 | Milestone | Scope | Status |
 |---|---|---|
-| M0 | Architecture and initial save/read module | Draft source available |
-| M1 | USB host, FAT32, Wi-Fi, integrated firmware and persistence tests | Planned |
-| M2 | Local dashboard, listing, keyword search and wiki | Planned |
+| M0 | Repository discovery and reproducible ESP32-S3 build baseline | Build configured |
+| M1 | USB host, FAT32 and persistence tests | Planned |
+| M2 | Local Wi-Fi, dashboard, keyword search, wiki and persistent context saver | Planned |
 | M3 | Authentication, encryption, backups and deletion | Planned |
 | M4 | Direct hotspot and secure remote VPN access | Planned |
 | M5 | Provider-independent AI client and offline LLM integration | Planned |
