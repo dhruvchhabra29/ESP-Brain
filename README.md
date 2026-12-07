@@ -443,6 +443,13 @@ endpoint and model. One unresolved semantic attempt can be active at a time.
 Scheduled queue scanning continues with offline drafts. Model transmission
 requires explicit per-report authorization on the physical UART bench.
 
+For a complete live bench check, run
+`python tests/hardware/nim_live_workflow.py --port PORT` from a private
+terminal. It prompts for Wi-Fi and the NIM key, submits one synthetic report,
+checks that its exact bytes survive, and displays the proposal for approval.
+On approval it verifies the archived revision and original source after
+reboot. A failed attempt prints the retained report ID and SHA-256 for retry.
+
 ### M6 knowledge health and cache
 
 The owner runs `health inbox|wiki OFFSET [AS_OF [STALE_DAYS]]` for a

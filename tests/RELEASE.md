@@ -40,9 +40,9 @@ synthetic identities and must be discarded after each test.
 
 ## Deployment gates
 
-- Complete NIM authentication and model validation with owner-provisioned
-  credentials and only synthetic evidence. Test the live reviewed BrainKeeper
-  proposal path, provider outage and queued recovery.
+- Run `tests/hardware/nim_live_workflow.py --port PORT` from a private terminal
+  to verify NVIDIA authentication, proposal review and reboot readback using
+  only synthetic evidence. Test provider outage and queued recovery separately.
 - Power off the original computer and verify a second authorized client can
   compile and restore context. Revoke its grant, prove the denial, then repeat
   through the intended private VPN gateway from a separate network.

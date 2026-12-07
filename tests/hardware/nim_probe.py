@@ -58,32 +58,42 @@ def mock(port):
     print(metrics.decode("ascii"))
 
 
-def live(port, args):
+def read_credentials():
     # Abort on hosts without a terminal that can turn input echo off.
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
-        provisioning = {
+        return {
             "ssid": getpass.getpass("Wi-Fi SSID: "),
             "wifi_password": getpass.getpass("Wi-Fi password: "),
             "key": getpass.getpass("Provider API key: "),
         }
-    options = ("endpoint", "model", "input_limit", "output_limit", "daily_requests", "daily_tokens")
-    provisioning.update((name, getattr(args, name)) for name in options if getattr(args, name) is not None)
-    provisioning["disable_thinking"] = args.disable_thinking or not (args.model or args.endpoint)
+
+
+def request_live(port, provisioning):
     provisioning["utc"] = int(time.time())
-    if args.source:
-        provisioning.update(source=args.source, source_hash=args.source_hash)
     frame = bytearray(json.dumps(provisioning, separators=(",", ":")), "ascii")
-    provisioning.clear()
     try:
         port.reset_input_buffer()
         submit(port, frame)
     finally:
         frame[:] = bytes(len(frame))
     status = receive(port, STATUS, timeout=35)
-    print(status[0].decode("ascii"))
-    print(receive(port, HEAP)[0].decode("ascii"))
-    return 0 if status[1] == b"ok" else 1
+    print(status[0].decode("ascii"), flush=True)
+    print(receive(port, HEAP)[0].decode("ascii"), flush=True)
+    return status[1]
+
+
+def live(port, args):
+    provisioning = read_credentials()
+    options = ("endpoint", "model", "input_limit", "output_limit", "daily_requests", "daily_tokens")
+    provisioning.update((name, getattr(args, name)) for name in options if getattr(args, name) is not None)
+    provisioning["disable_thinking"] = args.disable_thinking or not (args.model or args.endpoint)
+    if args.source:
+        provisioning.update(source=args.source, source_hash=args.source_hash)
+    try:
+        return 0 if request_live(port, provisioning) == b"ok" else 1
+    finally:
+        provisioning.clear()
 
 
 def main():

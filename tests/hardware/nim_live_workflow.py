@@ -1,0 +1,98 @@
+"""Privately provision and test a synthetic BrainKeeper report with NVIDIA NIM."""
+
+import argparse
+import hashlib
+import secrets
+
+import serial
+
+from context_checkpoint import response
+from nim_probe import read_credentials, request_live
+from usb_persistence import expect, reset, send
+from vault_workflow import line_matching, upload
+
+
+def verify_report(port, source, evidence):
+    send(port, f"inbox-read {source}")
+    port.timeout = 5
+    try:
+        original = port.read(len(evidence))
+    finally:
+        port.timeout = 0.25
+    expect(port, f"INBOX_READ {source}".encode())
+    if original != evidence:
+        raise RuntimeError("Synthetic report bytes differ from the saved evidence")
+
+
+def workflow(port, credentials):
+    marker = secrets.token_hex(5)
+    evidence = (f"# Synthetic storage report {marker}\n"
+                "The test fixture saved a 43-byte sample and restored identical bytes over USB.\n"
+                "This is synthetic evidence for a hardware integration test.\n").encode()
+    digest = hashlib.sha256(evidence).hexdigest()
+    source = upload(port, f"inbox-add nim-live fixture uart-bench {marker} - - "
+                         f"{len(evidence)} Synthetic inference test", evidence, b"INBOX")
+    verify_report(port, source, evidence)
+    credentials.update(source=source, source_hash=digest, disable_thinking=True, input_limit=2048)
+    try:
+        outcome = request_live(port, credentials)
+    finally:
+        credentials.clear()
+    verify_report(port, source, evidence)
+    if outcome != b"ok":
+        print(f"LIVE retained source={source} sha256={digest}", flush=True)
+        return 1
+
+    send(port, f"keeper-review {source}")
+    draft = response(port, f"KEEPER_REVIEW {source}".encode())
+    draft_hash = hashlib.sha256(draft).hexdigest()
+    if source.encode() not in draft or digest.encode() not in draft:
+        raise RuntimeError("Proposal provenance does not match the synthetic report")
+    print(f"LIVE review source={source} draft_sha256={draft_hash}", flush=True)
+    print("\nSynthetic evidence:\n" + evidence.decode(), flush=True)
+    print("Proposed wiki entry:\n" + draft.decode(), flush=True)
+    print("Review the proposal against the synthetic evidence before accepting it.", flush=True)
+    if input("Publish the reviewed synthetic proposal? [y/N] ").strip().lower() != "y":
+        print("LIVE pending-review", flush=True)
+        return 0
+
+    send(port, f"keeper-approve {source} {draft_hash}")
+    expect(port, f"approved {draft_hash} -".encode())
+    send(port, f"keeper-apply {source}")
+    receipt = line_matching(port, rb"KEEPER " + source.encode() + rb" archived " +
+                            draft_hash.encode() + rb" ([0-9a-f]{32})")
+    revision = receipt[1].decode()
+    send(port, "eject")
+    expect(port, b"EJECTED safe to remove")
+    reset(port)
+    expect(port, b"usb_storage: READY")
+    verify_report(port, source, evidence)
+    send(port, f"keeper-status {source}")
+    expect(port, f"KEEPER {source} archived {draft_hash} {revision}".encode())
+    print(f"LIVE published revision={revision} reboot-readback=verified", flush=True)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", required=True)
+    args = parser.parse_args()
+    credentials = read_credentials()
+    port = serial.Serial(baudrate=115200, timeout=0.25, write_timeout=3)
+    port.port = args.port
+    port.dtr = port.rts = False
+    try:
+        with port:
+            reset(port)
+            expect(port, b"usb_storage: READY")
+            try:
+                return workflow(port, credentials)
+            finally:
+                send(port, "eject")
+                expect(port, b"EJECTED safe to remove")
+    finally:
+        credentials.clear()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
