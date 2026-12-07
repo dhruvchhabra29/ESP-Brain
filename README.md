@@ -94,7 +94,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M5 Autonomous BrainKeeper | Offline queue, reviewed evidence drafts, idempotent publication and archive receipts. Live semantic maintenance pending. |
 | M6 Knowledge health and intelligence cache | Deterministic paged lint, evidence-date ranking and a scoped revision-bound cache |
 | M7 Dashboard, independent access and recovery | On-device HTTPS hotspot and dashboard, with encrypted host snapshots. Remote and at-rest deployment gates remain. |
-| M8 Automatic collection and cross-AI integration | Planned |
+| M8 Automatic collection and cross-AI integration | Scoped REST client, reviewed reports, durable Git cursor and read-only MCP bridge |
 | M9 Advanced retrieval | Planned |
 | M10 Hardware validation and release | Planned |
 
@@ -485,6 +485,16 @@ deployment acceptance tests are complete. [Authenticated encryption](https://cry
 python clients/snapshot.py create /mount/esp-brain /safe/location/vault.snapshot
 python clients/snapshot.py restore /safe/location/vault.snapshot /new/mount/esp-brain
 ```
+
+### M8 report and assistant clients
+
+Use the [client guide](clients/README.md) for versioned REST, reviewed Codex or
+Claude Code reports, manually selected ChatGPT excerpts, repository activity,
+and read-only MCP configuration. The clients use the same scoped device API.
+They work without a provider account. The MCP bridge serves the documented
+2025-11-25 stdio protocol. Test coverage uses a synthetic HTTPS server with
+certificate verification and permission failures. Commercial application
+connections require separate verification. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
 ## Contributing
 
