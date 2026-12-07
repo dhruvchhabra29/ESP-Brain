@@ -35,6 +35,8 @@ synthetic identities and must be discarded after each test.
    separate client over Wi-Fi. Transfer only the generated zip to that client.
    Run its `peer_check.py` after joining the test hotspot. Preserve the sanitized
    `status.jsonl` and discard the temporary client bundle when the test ends.
+   A separate Windows device passed scoped HTTPS context, checkpoint restore,
+   and client revocation over the ESP32 hotspot.
 5. Run `tests/benchmarks/retrieval.py` and record corpus, coverage and result
    bytes for keyword mode, hybrid mode and the host baselines.
 6. Run `release_soak.py --port PORT --seconds 180` or longer. Record actual

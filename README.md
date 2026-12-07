@@ -13,8 +13,9 @@ enforce access, and retrieve context while the original computer is off.
 > and certificate-verified HTTPS requests on the device's own network stack.
 > The repository includes a local dashboard, encrypted snapshot tools, REST
 > and MCP clients, and retrieval and release verification harnesses. A separate
-> network client and production storage and
-> recovery remain deployment checks. Use synthetic data on a spare drive.
+> Windows device passed the hotspot context, checkpoint and revocation test.
+> Production storage and recovery remain deployment checks. Use synthetic data
+> on a spare drive.
 
 ## Architecture
 
@@ -93,7 +94,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M4 NVIDIA NIM integration | Authenticated live Nemotron 3.5 Lightning call verified on ESP32-S3 |
 | M5 Autonomous BrainKeeper | Offline queue and owner-reviewed hosted proposal verified. Automatic semantic scheduling remains open. |
 | M6 Knowledge health and intelligence cache | Deterministic paged lint, evidence-date ranking and a scoped revision-bound cache |
-| M7 Dashboard, independent access and recovery | On-device HTTPS hotspot and dashboard, with encrypted host snapshots. Remote and at-rest deployment gates remain. |
+| M7 Dashboard, independent access and recovery | HTTPS hotspot verified with a separate Windows client, with encrypted host snapshots. Remote and at-rest deployment gates remain. |
 | M8 Automatic collection and cross-AI integration | Scoped REST client, reviewed reports, durable Git cursor and read-only MCP bridge |
 | M9 Advanced retrieval | Optional bounded lexical and character-trigram ranking, benchmarked on ESP32-S3 |
 | M10 Hardware validation and release | Release verification harness and hardware soak. Deployment acceptance remains open. |
