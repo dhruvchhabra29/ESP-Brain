@@ -1,10 +1,13 @@
 """Verify start, mutual radio exclusion and stop using ephemeral bench credentials."""
 
 import argparse
+import hashlib
+import json
 import secrets
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from usb_persistence import expect, reset, send
@@ -28,6 +31,10 @@ def main():
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         reset(port)
         expect(port, b"usb_storage: READY")
+        token = secrets.token_hex(32)
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        send(port, f"client-grant link-reader link-fixture read {digest}")
+        expect(port, b"CLIENT_GRANTED link-reader")
         send(port, "link-status")
         expect(port, b"LINK inactive")
         start(port, "esp-brain-test-" + secrets.token_hex(4), secrets.token_hex(16),
@@ -39,12 +46,24 @@ def main():
             expect(port, b"ERR 429 command queue full")
             send(port, "status")
             expect(port, b"STATE READY")
+            frame = bytearray(json.dumps({"certificate": certificate.read_text(), "client": "link-reader",
+                                          "project": "link-fixture", "token": token,
+                                          "utc": int(time.time())}, separators=(",", ":")).encode())
+            try:
+                send(port, f"link-check {len(frame)}")
+                expect(port, f"BODY {len(frame)}".encode())
+                port.write(frame)
+            finally:
+                frame[:] = bytes(len(frame))
+            expect(port, b"LINK_CHECK authorized=200 scoped=1 denied=403 rejected=401", budget=20)
         finally:
             send(port, "link-stop")
             expect(port, b"LINK inactive")
+            send(port, "client-revoke link-reader")
+            expect(port, b"CLIENT_REVOKED link-reader")
             send(port, "eject")
             expect(port, b"EJECTED safe to remove")
-    print("HTTPS hotspot startup, radio isolation, offline storage and shutdown passed.")
+    print("HTTPS hotspot, local verified TLS and scoped authorization, offline storage and shutdown passed.")
 
 
 if __name__ == "__main__":

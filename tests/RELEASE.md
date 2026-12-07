@@ -1,0 +1,57 @@
+# ESP Brain release evidence
+
+Use the known spare-drive bench and record the commit, board, ESP-IDF version,
+SDK configuration, flashed image hashes and logs. The firmware and backup
+tools are still intended for synthetic development data.
+
+## Reproducible builds and host tests
+
+Use ESP-IDF v5.5.6 and an initialized SDK environment. The reproducibility
+setting excludes app and bootloader build timestamps. From a fixed checkout,
+build twice into separate directories and compare the three flashed images.
+
+```bash
+sh tests/host/run.sh
+sh tests/host/run_inference.sh "$IDF_PATH"
+python -m unittest discover -s tests/host -p 'test_*.py'
+sh tests/release_build.sh /absolute/path/to/new-build-root
+```
+
+The Python suite needs the versions in `clients/requirements.txt` and an
+OpenSSL command for temporary TLS fixtures. Local test certificates have
+synthetic identities and must be discarded after each test.
+
+## Physical bench
+
+1. Software-eject the attached drive before flashing the full build. Verify
+   the bootloader, partition table and app hashes.
+2. Run the storage, vault, client scope and checkpoint hardware workflows.
+   Run `nim_probe.py` with no `--live` argument to confirm offline operation.
+3. Run `keeper_workflow.py` and `health_cache.py` to exercise publication
+   authorization, restart, evidence, expiry and scoped cache retrieval.
+4. Run `hotspot_workflow.py` with the owner UART. Its synthetic certificate
+   and grant test TLS and scoped requests on the board's own network stack.
+   A separate authorized client must still join over Wi-Fi and use the device.
+5. Run `tests/benchmarks/retrieval.py` and record corpus, coverage and result
+   bytes for keyword mode, hybrid mode and the host baselines.
+6. Run `release_soak.py --port PORT --seconds 180` or longer. Record actual
+   elapsed time, operation count and free-heap low-water marks. A short soak
+   does not establish unattended stability or power efficiency.
+
+## Deployment gates
+
+- Complete NIM authentication/model validation with owner-provisioned credentials
+  and only synthetic evidence. Connect authorized live semantic results to
+  BrainKeeper, preserve reviewed revision provenance, and demonstrate provider
+  outage and queued recovery without exposing private data.
+- Power off the original computer and verify a second authorized client can
+  compile and restore context. Revoke its grant, prove the denial, then repeat
+  through the intended private VPN gateway from a separate network.
+- Restore a verified encrypted snapshot on independent media and boot from it.
+  Verify the mounted vault encryption and credential lifecycle before storing
+  private data. Certificate trust, revocation, failed I/O and enforced scope
+  must be exercised on the deployed network.
+- Measure power with a suitable USB meter, VBUS behavior, peak memory under
+  live traffic, physical storage faults and long-running stability. Record
+  equipment and test duration. Review device exposure and update procedures
+  before preparing a production release.

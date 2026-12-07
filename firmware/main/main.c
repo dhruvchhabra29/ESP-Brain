@@ -9,6 +9,7 @@
 #include "brain_health.h"
 #include "brain_link.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "nim_bench.h"
 #include "usb_storage.h"
@@ -381,6 +382,14 @@ static void submit_line(char *line)
     if (strcmp(line, "nim-status") == 0) {
         nim_bench_status();
         return;
+    } else if (strcmp(line, "metrics") == 0) {
+        printf("METRICS uptime_ms=%lld internal_free=%zu internal_min=%zu psram_free=%zu psram_min=%zu\n",
+               (long long)(esp_timer_get_time() / 1000),
+               heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+               heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+               heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+               heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        return;
     } else if (strcmp(line, "nim-mock") == 0) {
         result = start_nim_probe(NULL);
     } else if (strncmp(line, "nim-live ", 9) == 0) {
@@ -393,20 +402,22 @@ static void submit_line(char *line)
         if (result == ESP_OK) {
             puts("LINK inactive");
         }
-    } else if (strncmp(line, "link-start ", 11) == 0) {
+    } else if (strncmp(line, "link-start ", 11) == 0 || strncmp(line, "link-check ", 11) == 0) {
+        bool start_link = line[5] == 's';
         unsigned long size;
         if (!number(line + 11, LINK_FRAME_LIMIT, &size) || !size) {
             result = ESP_ERR_INVALID_ARG;
         } else {
             bool complete = read_frame(link_frame, size);
             link_frame[size] = 0;
-            result = complete ? brain_link_start(link_frame, size) : ESP_OK;
+            result = !complete ? ESP_OK : start_link ? brain_link_start(link_frame, size) :
+                     brain_link_check(link_frame, size);
             volatile char *clear = link_frame;
             for (size_t i = 0; i < size; ++i) {
                 clear[i] = 0;
             }
             if (!complete || result == ESP_OK) {
-                if (complete) {
+                if (complete && start_link) {
                     puts("LINK active https://192.168.4.1/");
                 }
                 return;
@@ -494,7 +505,7 @@ static void submit_line(char *line)
              "client-grant, client-revoke, client-find, client-read, client-meta, "
              "client-add, client-context, client-hybrid, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
              "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, "
-             "link-start, link-stop, link-status");
+             "link-start, link-check, link-stop, link-status, metrics");
         return;
     }
 
@@ -528,7 +539,8 @@ void app_main(void)
              (used >= 11 && memcmp(line, "client-add ", 11) == 0) ||
              (used >= 10 && memcmp(line, "cache-add ", 10) == 0) ||
              (used >= 9 && memcmp(line, "nim-live ", 9) == 0) ||
-             (used >= 11 && memcmp(line, "link-start ", 11) == 0))) {
+             (used >= 11 && (memcmp(line, "link-start ", 11) == 0 ||
+                             memcmp(line, "link-check ", 11) == 0)))) {
             // Consume the LF before switching from the command header to its raw body.
             continue;
         }

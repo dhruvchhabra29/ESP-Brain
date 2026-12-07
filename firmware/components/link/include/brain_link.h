@@ -9,3 +9,4 @@
 esp_err_t brain_link_start(char *frame, size_t size);
 esp_err_t brain_link_stop(void);
 int brain_link_running(void);
+esp_err_t brain_link_check(char *frame, size_t size);

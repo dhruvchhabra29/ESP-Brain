@@ -96,7 +96,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M7 Dashboard, independent access and recovery | On-device HTTPS hotspot and dashboard, with encrypted host snapshots. Remote and at-rest deployment gates remain. |
 | M8 Automatic collection and cross-AI integration | Scoped REST client, reviewed reports, durable Git cursor and read-only MCP bridge |
 | M9 Advanced retrieval | Optional bounded lexical and character-trigram ranking, benchmarked on ESP32-S3 |
-| M10 Hardware validation and release | Planned |
+| M10 Hardware validation and release | Release verification harness and hardware soak. Deployment acceptance remains open. |
 
 The release demonstration will ingest a Codex report, preserve its source
 through a Nemotron-assisted wiki update, and let a second client restore
@@ -513,6 +513,20 @@ timings include UART transfer. Keyword and hybrid runs use different query
 terms and scan coverage. This comparison measures both complete workflows.
 The fixture does not represent large-corpus performance, human retrieval
 time or savings under a model-specific tokenizer.
+
+On the isolated-topic bench run, both device modes ranked all three expected
+reports first. Keyword mode took 892 ms median and returned 636 bytes.
+Hybrid took 1,145 ms and returned 1,183 bytes. SQLite matched all three and
+returned 165 bytes median in 0.03 ms, excluding index setup and I/O transfer.
+These measurements support keeping keyword retrieval as the default.
+
+### M10 release validation
+
+The [release evidence checklist](tests/RELEASE.md) covers repeatable ESP-IDF
+builds, restore, scoped access, heap sampling and the end-to-end demo. The
+bench uses a spare FAT32 drive and test data. Production deployment requires
+the live provider lifecycle, independent client and recovery demonstration,
+encrypted removable storage, and sustained hardware measurement.
 
 ## Contributing
 
