@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define BRAIN_NIM_ENDPOINT "https://integrate.api.nvidia.com/v1/chat/completions"
-#define BRAIN_NIM_MODEL "nvidia/nemotron-3-nano-30b-a3b"
+#define BRAIN_NIM_MODEL "nvidia/nemotron-3.5-lightning-30b-a3b"
 #define BRAIN_AI_BODY_MAX 3072
 #define BRAIN_AI_RESPONSE_MAX 8192
 #define BRAIN_AI_FACTS_MAX 4

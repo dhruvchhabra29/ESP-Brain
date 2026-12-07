@@ -367,14 +367,14 @@ budgets, restart restoration and revocation without network or AI access.
 
 ### M4 synthetic inference bench
 
-The default model is `nvidia/nemotron-3-nano-30b-a3b`, using the NVIDIA-hosted
+The default model is `nvidia/nemotron-3.5-lightning-30b-a3b`, using the NVIDIA-hosted
 `https://integrate.api.nvidia.com/v1/chat/completions` endpoint with thinking
 disabled and streaming off. The adapter requests JSON in the prompt and
 locally validates the completion envelope, token usage and versioned proposal.
 It requires one complete choice and source IDs matching the supplied evidence.
 Model availability and service quotas depend on the account.
-[NVIDIA hosted chat-completions reference](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-nano-30b-a3b-infer)
-· [Nemotron model parameters](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-nano-30b-a3b)
+[NVIDIA hosted chat-completions reference](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-5-lightning-30b-a3b-infer)
+· [Nemotron model parameters](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-5-lightning-30b-a3b)
 
 Run the [hardware probe](tests/hardware/nim_probe.py) in the ESP-IDF Python
 environment over the separate UART connection. The default command runs the
