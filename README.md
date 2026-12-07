@@ -14,6 +14,8 @@ enforce access, and retrieve context while the original computer is off.
 > The repository includes a local dashboard, encrypted snapshot tools, REST
 > and MCP clients, and retrieval and release verification harnesses. A separate
 > Windows device passed the hotspot context, checkpoint and revocation test.
+> The saved encrypted hotspot also started after reset, and a Windows client
+> verified context and checkpoint restore with the saved HTTPS identity.
 > Production storage and recovery remain deployment checks. Use synthetic data
 > on a spare drive.
 
