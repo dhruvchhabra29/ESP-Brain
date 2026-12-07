@@ -19,6 +19,57 @@ enforce access, and retrieve context while the original computer is off.
 > Production storage and recovery remain deployment checks. Use synthetic data
 > on a spare drive.
 
+## Share project memory across devices and AI agents
+
+Use one ESP Brain as the shared project memory for your agents. For example,
+Codex on a Mac and a local agent on the same Mac can submit separate reports
+to `example-project`. Claude Code on Windows can then retrieve the latest
+authorized context, and you can open the dashboard on your phone and pass the
+context to a chat assistant manually. The ESP32 holds the reports, source
+references, and checkpoints, so a handoff can work after the first device
+powers off. Keep syncing source code through Git.
+
+1. **Give each agent installation a project-scoped client ID and token.**
+   Use `contribute` for agents that only submit reports, `read` for agents that
+   only retrieve context, and `read-contribute` for agents that do both or
+   create checkpoints. The physical owner can revoke an individual grant
+   without interrupting the other agents. The current firmware supports eight
+   grants, each scoped to one project. See [client grant setup](#m3-client-access-bench).
+2. **Save a report at the end of a work session.** Include what changed,
+   decisions, test evidence, unresolved issues, and the next action. Review
+   the report before submission. Use the [report template](clients/README.md#reviewed-assistant-reports)
+   with the same project and topic across devices. The ESP32 keeps each
+   original report with its contributor and evidence. BrainKeeper can turn
+   reviewed findings into wiki entries.
+3. **Retrieve a handoff at the start of the next session.** Ask the device
+   to compile a budgeted context for the project and topic. Save a checkpoint
+   when the next agent needs the exact same package. Use the CLI, a [compatible
+   read-only MCP client](clients/README.md#mcp), or copy the context from the
+   HTTPS dashboard. Commercial chat apps use reports and context you explicitly
+   select and share. Their full chat histories stay in their own apps.
+
+Join the ESP Brain hotspot on each computer and save its trusted CA as
+`brain-ca.pem`. Prepare `report.local.json` on the Mac using the template.
+Save `context-request.json` on Windows with the same project and topic, for
+example `{"project":"example-project","topic":"storage","budget":2048,"json":false}`.
+Run each command from the repository root on the indicated computer. The CLI
+prompts privately for that client's token. Pass the context output to the
+receiving agent along with its next task.
+
+```sh
+# Mac, using a read-contribute grant
+python3 clients/report.py manual report.local.json > request.local.json
+python3 clients/brainlink.py --client mac-codex --trust brain-ca.pem contribute request.local.json
+
+# Windows, using a separate read grant
+python3 clients/brainlink.py --client windows-agent --trust brain-ca.pem context context-request.json
+```
+
+Direct hotspot access works offline. Cloud agents on those devices need
+their own internet connection. Shared Wi-Fi access and automatic semantic
+scheduling are still in development. The standalone Windows test verified
+context and checkpoint restoration from the ESP32 with the original Mac off.
+
 ## Architecture
 
 | Layer | Where it runs | Responsibilities |
