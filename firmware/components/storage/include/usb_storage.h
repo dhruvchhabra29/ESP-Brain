@@ -37,6 +37,9 @@ typedef enum {
     STORAGE_KEEPER_REVIEW,
     STORAGE_KEEPER_APPROVE,
     STORAGE_KEEPER_APPLY,
+    STORAGE_HEALTH,
+    STORAGE_CACHE_ADD,
+    STORAGE_CLIENT_CACHE,
 } storage_command_t;
 
 esp_err_t usb_storage_start(void);
@@ -65,6 +68,7 @@ typedef struct {
     char created[21];
     char evidence[11];
     char parent[STORE_ID_LENGTH + 1];
+    char model[96];
     size_t size;
     unsigned char body[STORE_NOTE_LIMIT];
 } storage_upload_t;

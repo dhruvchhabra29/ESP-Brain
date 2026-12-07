@@ -7,6 +7,8 @@
 #include <string.h>
 
 #include "bootloader_random.h"
+#include "brain_cache.h"
+#include "brain_health.h"
 #include "brain_keeper.h"
 #include "contribution.h"
 #include "driver/uart.h"
@@ -78,6 +80,7 @@ static storage_state_t state;
 static unsigned mounted_epoch;
 static record_store_t store, inbox, wiki, checkpoints;
 static record_store_t keeper_jobs;
+static record_store_t cache;
 static char context_output[CONTEXT_MAX_BUDGET + 1];
 static vault_index_t source_index;
 static guard_db_t clients;
@@ -86,6 +89,7 @@ static storage_upload_t upload;
 static atomic_bool upload_busy;
 static unsigned upload_generation;
 static bool keeper_ready;
+static bool cache_ready;
 static unsigned keeper_cursor;
 static int64_t keeper_at;
 
@@ -164,6 +168,7 @@ static bool unmount_volume(void)
     atomic_fetch_add(&generation, 1);
     source_index.valid = 0;
     keeper_ready = false;
+    cache_ready = false;
     if (volume) {
         esp_err_t error = msc_host_vfs_unregister(volume);
         if (error != ESP_OK) {
@@ -267,6 +272,11 @@ static void mount_volume(void)
     if (result) {
         ESP_LOGW(TAG, "BrainKeeper journal unavailable: errno=%d", result);
     }
+    result = store_open_cache(&cache, MOUNT_PATH);
+    if (!result) {
+        result = recover_collection(&cache, "cache");
+    }
+    cache_ready = !result;
 
     atomic_fetch_add(&generation, 1);
     transition(READY);
@@ -468,6 +478,54 @@ static int run_keeper(request_t *request)
     return error;
 }
 
+static int run_health(request_t *request)
+{
+    keeper_t keeper = keeper_on_volume();
+    keeper.guard = request_guard;
+    keeper.context = request;
+    if (!keeper_ready) {
+        keeper.jobs = NULL;
+    }
+    brain_health_t report;
+    int result = brain_health_scan(&keeper, request->scope.wiki, request->offset,
+                                   request->scope.from_date[0] ? request->scope.from_date : NULL,
+                                   request->scope.budget, &report);
+    uint64_t capacity, available;
+    if (!result && esp_vfs_fat_info(MOUNT_PATH, &capacity, &available) != ESP_OK) {
+        result = EIO;
+    }
+    if (!result && !media_guard(NULL)) {
+        printf("HEALTH checked=%u corrupt=%u broken=%u historical=%u stale=%u unknown=%u "
+               "queued=%u review=%u approved=%u archived=%u duplicate=%u job_errors=%u "
+               "free=%llu capacity=%llu next=%u more=%d\n", report.checked, report.corrupt,
+               report.broken, report.historical, report.stale, report.unknown_time, report.queued,
+               report.review, report.approved, report.archived, report.duplicate, report.job_errors,
+               (unsigned long long)available, (unsigned long long)capacity, report.next, report.more);
+    }
+    return result;
+}
+
+static int save_cache(void)
+{
+    if (!cache_ready) {
+        return EAGAIN;
+    }
+    const cache_answer_t answer = {
+        .project = upload.scope.project, .revision = upload.source, .provider = upload.scope.page,
+        .model = upload.model, .generated = upload.evidence[0] ? upload.evidence : NULL,
+        .body = upload.body, .size = upload.size,
+    };
+    store_record_t record;
+    int replayed;
+    int result = brain_cache_save(&cache, &wiki, &inbox, &answer, available_bytes,
+                                  media_guard, NULL, &record, &replayed);
+    if (!result && !media_guard(NULL)) {
+        printf("CACHE_%s %s %s %zu\n", replayed ? "REPLAY" : "SAVED", record.id,
+               record.sha256, record.size);
+    }
+    return result;
+}
+
 static void update_client(const request_t *request)
 {
     if (!clients_ready) {
@@ -578,7 +636,7 @@ static bool is_client_request(storage_command_t command)
     return command == STORAGE_CLIENT_READ || command == STORAGE_CLIENT_META ||
            command == STORAGE_CLIENT_FIND || command == STORAGE_CLIENT_CONTEXT ||
            command == STORAGE_CLIENT_CHECKPOINT || command == STORAGE_CLIENT_RESTORE ||
-           command == STORAGE_CLIENT_ADD;
+           command == STORAGE_CLIENT_ADD || command == STORAGE_CLIENT_CACHE;
 }
 
 static void run_request(request_t *request)
@@ -772,6 +830,19 @@ static void run_request(request_t *request)
     case STORAGE_KEEPER_APPLY:
         result = run_keeper(request);
         break;
+    case STORAGE_HEALTH:
+        result = run_health(request);
+        break;
+    case STORAGE_CACHE_ADD:
+        result = save_cache();
+        break;
+    case STORAGE_CLIENT_CACHE:
+        result = cache_ready ? brain_cache_read(&cache, &wiki, &inbox, request->id,
+                                                  request->scope.project, client_sink, request) : EAGAIN;
+        if (!result && !media_guard(NULL)) {
+            printf("\nCLIENT_READ %s\n", request->id);
+        }
+        break;
     case STORAGE_EJECT:
         transition(DRAINING);
         if (unmount_volume()) {
@@ -828,7 +899,7 @@ static void storage_worker(void *arg)
         if (xQueueReceive(requests, &request, pdMS_TO_TICKS(20)) == pdTRUE) {
             run_request(&request);
             if (request.command == STORAGE_INBOX_ADD || request.command == STORAGE_WIKI_ADD ||
-                request.command == STORAGE_CLIENT_ADD) {
+                request.command == STORAGE_CLIENT_ADD || request.command == STORAGE_CACHE_ADD) {
                 atomic_store(&upload_busy, false);
             }
         }

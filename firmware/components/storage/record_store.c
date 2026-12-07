@@ -112,6 +112,11 @@ int store_open_jobs(record_store_t *store, const char *trusted_mount)
     return open_collection(store, trusted_mount, "v2/jobs", 0);
 }
 
+int store_open_cache(record_store_t *store, const char *trusted_mount)
+{
+    return open_collection(store, trusted_mount, "v2/cache", 1);
+}
+
 static int read_file(const char *path, void *data, size_t capacity, size_t *size)
 {
     FILE *file = fopen(path, "rb");

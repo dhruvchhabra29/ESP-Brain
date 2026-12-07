@@ -22,11 +22,13 @@ typedef struct {
 typedef struct {
     const context_query_t *query;
     record_store_t *collection;
+    record_store_t *inbox;
     store_guard_t guard;
     void *context;
     candidate_t candidates[CONTEXT_SOURCES];
     unsigned count;
     int wiki;
+    char date[11];
 } scan_t;
 
 static int eligible(const store_record_t *record, const unsigned char *metadata,
@@ -39,11 +41,19 @@ static int eligible(const store_record_t *record, const unsigned char *metadata,
         (query->topic && strcmp(topic, query->topic) != 0)) {
         return 0;
     }
+    if (scan->wiki) {
+        char source[STORE_ID_LENGTH + 1], parent[STORE_ID_LENGTH + 1];
+        int error = vault_wiki_evidence(scan->inbox, record, metadata, project, topic,
+                                        source, parent, scan->date);
+        if (error) {
+            return error == ENOENT || error == EILSEQ || error == EINVAL ? 0 : -error;
+        }
+    } else {
+        contribution_evidence_date(metadata, size, scan->date);
+    }
     if (query->from_date || query->to_date) {
-        char date[11];
-        contribution_evidence_date(metadata, size, date);
-        if (!date[0] || (query->from_date && strcmp(date, query->from_date) < 0) ||
-            (query->to_date && strcmp(date, query->to_date) > 0)) {
+        if (!scan->date[0] || (query->from_date && strcmp(scan->date, query->from_date) < 0) ||
+            (query->to_date && strcmp(scan->date, query->to_date) > 0)) {
             return 0;
         }
     }
@@ -108,7 +118,7 @@ static int collect_candidate(const store_record_t *record, void *context)
     candidate_t entry = {.wiki = scan->wiki};
     strcpy(entry.id, record->id);
     strcpy(entry.hash, record->sha256);
-    contribution_evidence_date(scan->collection->provenance, record->provenance_size, entry.date);
+    strcpy(entry.date, scan->date);
     extract(scan->collection->scratch, record->size, scan->query->keyword, &entry);
 
     unsigned count = scan->count;
@@ -219,7 +229,7 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
         !output || capacity <= query->budget || !size) {
         return EINVAL;
     }
-    scan_t scan = {.query = query, .collection = inbox, .guard = guard, .context = context};
+    scan_t scan = {.query = query, .collection = inbox, .inbox = inbox, .guard = guard, .context = context};
     int error = store_find_visible(inbox, query->keyword, eligible, collect_candidate, scan_guard, &scan);
     if (error) {
         return error;

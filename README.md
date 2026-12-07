@@ -92,7 +92,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M3 Context compiler and memory firewall | Project-scoped access, budgeted context, and offline checkpoint restore |
 | M4 NVIDIA NIM integration | Verified HTTPS adapter implemented, with mock-verified schema, quotas and recovery. Live provider verification pending. |
 | M5 Autonomous BrainKeeper | Offline queue, reviewed evidence drafts, idempotent publication and archive receipts. Live semantic maintenance pending. |
-| M6 Knowledge health and intelligence cache | Planned |
+| M6 Knowledge health and intelligence cache | Deterministic paged lint, evidence-date ranking and a scoped revision-bound cache |
 | M7 Dashboard, independent access and recovery | Planned |
 | M8 Automatic collection and cross-AI integration | Planned |
 | M9 Advanced retrieval | Planned |
@@ -431,6 +431,21 @@ verifies the same wiki revision before recording the archive receipt. The
 raw inbox remains the canonical evidence. External semantic maintenance is
 pending. The [hardware workflow](tests/hardware/keeper_workflow.py) exercises
 the approval gate and restart behavior on a spare drive.
+
+### M6 knowledge health and cache
+
+The owner runs `health inbox|wiki OFFSET [AS_OF [STALE_DAYS]]` for a
+bounded integrity check. Use `YYYY-MM-DD` for a trusted reference date or
+`-` for unknown. The default threshold is 60 days. Reports include capacity,
+corrupt or broken records, job phases and pagination. Staleness does not change
+project status. Wiki context uses the date of linked raw evidence.
+
+`cache-add PROJECT REVISION PROVIDER MODEL DATE N` stores up to 4 KiB of framed
+Markdown containing the query and synthesized answer. Use `-` for an unknown
+generation date. `client-read CLIENT TOKEN cache PROJECT ID` returns the package
+only while the client has read access and the cited revision is current and
+verifiable. Each cache entry cites one wiki revision and its linked raw source.
+The cache remains usable offline. Answers are supplied by the owner in this bench.
 
 ## Contributing
 

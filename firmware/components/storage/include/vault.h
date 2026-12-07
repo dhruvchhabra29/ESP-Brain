@@ -47,3 +47,9 @@ int vault_wiki_head(record_store_t *wiki, const vault_page_t *page, const char *
 // Returns 1 for a current revision, 0 for a historical or unrecognized revision, or -errno.
 int vault_wiki_current(record_store_t *wiki, const char *project, const char *topic,
                        const char *revision, const unsigned char *metadata, size_t size);
+
+// Validate parent and raw-source references in a verified wiki provenance header.
+int vault_wiki_evidence(record_store_t *inbox, const store_record_t *revision,
+                        const unsigned char *metadata, const char *project, const char *topic,
+                        char source[STORE_ID_LENGTH + 1], char parent[STORE_ID_LENGTH + 1],
+                        char date[11]);

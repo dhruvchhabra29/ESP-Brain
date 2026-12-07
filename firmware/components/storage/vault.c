@@ -256,3 +256,59 @@ int vault_wiki_current(record_store_t *wiki, const char *project, const char *to
     error = store_inspect_header(wiki, child, &next);
     return error == ENOENT ? 1 : error == 0 || error == EILSEQ ? 0 : -error;
 }
+
+static int read_link(const char *metadata, const char *field, char *output, int nullable)
+{
+    const char *start = strstr(metadata, field);
+    if (!start) {
+        return EILSEQ;
+    }
+    start += strlen(field);
+    if (nullable && strncmp(start, "null,", 5) == 0) {
+        output[0] = 0;
+        return 0;
+    }
+    if (*start++ != '"' || strlen(start) <= STORE_ID_LENGTH || start[STORE_ID_LENGTH] != '"') {
+        return EILSEQ;
+    }
+    memcpy(output, start, STORE_ID_LENGTH);
+    output[STORE_ID_LENGTH] = 0;
+    return store_valid_id(output) ? 0 : EILSEQ;
+}
+
+int vault_wiki_evidence(record_store_t *inbox, const store_record_t *revision,
+                        const unsigned char *metadata, const char *project, const char *topic,
+                        char source[STORE_ID_LENGTH + 1], char parent[STORE_ID_LENGTH + 1],
+                        char date[11])
+{
+    char text[STORE_PROVENANCE_LIMIT + 1];
+    if (revision->provenance_size > STORE_PROVENANCE_LIMIT ||
+        memchr(metadata, 0, revision->provenance_size)) {
+        return EILSEQ;
+    }
+    memcpy(text, metadata, revision->provenance_size);
+    text[revision->provenance_size] = 0;
+    int error = read_link(text, ",\"source_id\":", source, 0);
+    if (!error) {
+        error = read_link(text, ",\"parent_id\":", parent, 1);
+    }
+    if (error) {
+        return error;
+    }
+    store_record_t record;
+    error = store_inspect_header(inbox, source, &record);
+    if (error) {
+        return error;
+    }
+    char source_project[CONTRIBUTION_ID_LIMIT + 1], source_topic[CONTRIBUTION_ID_LIMIT + 1];
+    error = vault_record_scope(inbox->provenance, record.provenance_size, source_project, source_topic);
+    static const char key[] = ",\"source_sha256\":\"";
+    const char *hash = strstr(text, key);
+    if (error || !hash || strlen(hash += sizeof(key) - 1) <= STORE_HASH_LENGTH ||
+        hash[STORE_HASH_LENGTH] != '"' || memcmp(hash, record.sha256, STORE_HASH_LENGTH) != 0 ||
+        strcmp(project, source_project) || (source_topic[0] && strcmp(topic, source_topic))) {
+        return EILSEQ;
+    }
+    contribution_evidence_date(inbox->provenance, record.provenance_size, date);
+    return store_inspect(inbox, source, &record);
+}

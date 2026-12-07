@@ -46,6 +46,7 @@ typedef int (*store_match_t)(const store_record_t *record, void *context);
 int store_open(record_store_t *store, const char *trusted_mount);
 int store_open_checkpoints(record_store_t *store, const char *trusted_mount);
 int store_open_jobs(record_store_t *store, const char *trusted_mount);
+int store_open_cache(record_store_t *store, const char *trusted_mount);
 int store_open_wiki(record_store_t *store, const char *trusted_mount);
 int store_open_inbox(record_store_t *store, const char *trusted_mount);
 int store_recover(record_store_t *store, store_guard_t guard, void *context,

@@ -1,5 +1,7 @@
 #include "brain_context.h"
+#include "brain_cache.h"
 #include "brain_guard.h"
+#include "brain_health.h"
 #include "brain_keeper.h"
 #include "contribution.h"
 #include "record_store.h"
@@ -453,6 +455,42 @@ static void test_keeper(const char *mount)
     assert(keeper_prepare(&keeper, second.id, &status) == 0 && status.phase == KEEPER_REVIEW);
 }
 
+static void test_health_cache(const char *mount)
+{
+    record_store_t inbox, wiki, cache;
+    assert(store_open_inbox(&inbox, mount) == 0);
+    assert(store_open_wiki(&wiki, mount) == 0);
+    assert(store_open_cache(&cache, mount) == 0);
+    const contribution_t report = { .project_id = "health", .topic = "testing", .source_id = "old",
+        .contributor = "test", .title = "Evidence", .source = "evidence", .source_size = 8,
+        .evidence_date = "2024-02-29" };
+    store_record_t source, page, cached, next;
+    assert(contribution_save(&inbox, &report, ample_space, NULL, NULL, &source, &replayed) == 0);
+    vault_revision_t revision = {{"health", "testing", "lint"}, NULL, source.id, "page", 4};
+    assert(vault_wiki_save(&wiki, &inbox, &revision, ample_space, NULL, NULL, &page, &replayed) == 0);
+    keeper_t keeper = {&inbox, &wiki, NULL, ample_space, NULL, NULL};
+    brain_health_t health;
+    assert(brain_health_scan(&keeper, 1, 0, "2024-04-30", 60, &health) == 0);
+    assert(health.checked == 1 && health.stale == 1 && !health.broken && !health.unknown_time);
+    assert(brain_health_scan(&keeper, 1, 0, "2024-04-29", 60, &health) == 0 && !health.stale);
+    assert(brain_health_scan(&keeper, 1, 0, NULL, 60, &health) == 0 && health.unknown_time == 1);
+    const cache_answer_t answer = {"health", page.id, "mock", "mock/model", "2024-04-30", "answer", 6};
+    assert(brain_cache_save(&cache, &wiki, &inbox, &answer, ample_space, NULL, NULL, &cached, &replayed) == 0);
+    output_t out = {0};
+    assert(brain_cache_read(&cache, &wiki, &inbox, cached.id, "other", collect, &out) == ENOENT && !out.length);
+    assert(brain_cache_read(&cache, &wiki, &inbox, cached.id, "health", collect, &out) == 0);
+    assert(out.length == 6 && memcmp(out.bytes, "answer", 6) == 0);
+    revision.parent = page.id;
+    revision.body = "next";
+    assert(vault_wiki_save(&wiki, &inbox, &revision, ample_space, NULL, NULL, &next, &replayed) == 0);
+    out.length = 0;
+    assert(brain_cache_read(&cache, &wiki, &inbox, cached.id, "health", collect, &out) == ENOENT && !out.length);
+    char source_path[224];
+    snprintf(source_path, sizeof(source_path), "%s/%s/note.md", inbox.records, source.id);
+    create_file(source_path, "changed!");
+    assert(brain_health_scan(&keeper, 1, 0, "2024-04-30", 60, &health) == 0 && health.broken == 2);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -525,6 +563,10 @@ int main(int argc, char **argv)
     assert(mkdir(vault_mount, 0700) == 0);
     test_vault(vault_mount);
     test_keeper(vault_mount);
+    char health_mount[192];
+    snprintf(health_mount, sizeof(health_mount), "%s/health", argv[1]);
+    assert(mkdir(health_mount, 0700) == 0);
+    test_health_cache(health_mount);
     test_guard();
-    puts("record_store: journal, vault, guard, context, checkpoint, and BrainKeeper review tests passed");
+    puts("record_store: journal, vault, guard, context, checkpoints, keeper, health, and cache tests passed");
 }

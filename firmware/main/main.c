@@ -5,6 +5,8 @@
 #include <string.h>
 
 #include "driver/uart.h"
+#include "brain_cache.h"
+#include "brain_health.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nim_bench.h"
@@ -153,6 +155,62 @@ static esp_err_t upload_report(char *line)
     return usb_storage_finish_upload(operation);
 }
 
+static esp_err_t upload_cache(char *arguments)
+{
+    char *cursor;
+    const char *project = strtok_r(arguments, " ", &cursor);
+    const char *revision = strtok_r(NULL, " ", &cursor);
+    const char *provider = strtok_r(NULL, " ", &cursor);
+    const char *model = strtok_r(NULL, " ", &cursor);
+    const char *generated = strtok_r(NULL, " ", &cursor);
+    const char *length = strtok_r(NULL, " ", &cursor);
+    unsigned long size;
+    if (!contribution_valid_identifier(project) || !store_valid_id(revision) ||
+        !contribution_valid_identifier(provider) || !model || strlen(model) >= 96 ||
+        !generated || (strcmp(generated, "-") && !contribution_valid_date(generated)) ||
+        !number(length, CACHE_ANSWER_LIMIT, &size) || !size || strtok_r(NULL, " ", &cursor)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    storage_upload_t *frame = usb_storage_begin_upload();
+    if (!frame) {
+        return ESP_ERR_TIMEOUT;
+    }
+    strcpy(frame->scope.project, project);
+    strcpy(frame->source, revision);
+    strcpy(frame->scope.page, provider);
+    strcpy(frame->model, model);
+    if (strcmp(generated, "-") != 0) {
+        strcpy(frame->evidence, generated);
+    }
+    frame->size = size;
+    if (!read_frame(frame->body, size)) {
+        usb_storage_cancel_upload();
+        return ESP_OK;
+    }
+    return usb_storage_finish_upload(STORAGE_CACHE_ADD);
+}
+
+static esp_err_t submit_health(char *arguments)
+{
+    char *cursor;
+    const char *kind = strtok_r(arguments, " ", &cursor);
+    const char *position = strtok_r(NULL, " ", &cursor);
+    const char *date = strtok_r(NULL, " ", &cursor);
+    const char *days = strtok_r(NULL, " ", &cursor);
+    unsigned long offset, stale = BRAIN_DEFAULT_STALE_DAYS;
+    if (!kind || (strcmp(kind, "wiki") && strcmp(kind, "inbox")) ||
+        !number(position, UINT_MAX - STORE_SEARCH_SCAN, &offset) ||
+        (date && strcmp(date, "-") && !contribution_valid_date(date)) ||
+        (days && (!number(days, 3650, &stale) || !stale)) || strtok_r(NULL, " ", &cursor)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    storage_scope_t scope = {.wiki = strcmp(kind, "wiki") == 0, .budget = (unsigned)stale};
+    if (date && strcmp(date, "-")) {
+        strcpy(scope.from_date, date);
+    }
+    return usb_storage_submit_scoped(STORAGE_HEALTH, NULL, (unsigned)offset, &scope);
+}
+
 static esp_err_t submit_scoped(char *line)
 {
     storage_scope_t scope = {0};
@@ -274,7 +332,8 @@ static esp_err_t submit_client(char *line)
     const char *token = strtok_r(NULL, " ", &cursor);
     const char *kind = strtok_r(NULL, " ", &cursor);
     const char *project = strtok_r(NULL, " ", &cursor);
-    if (!kind || (strcmp(kind, "inbox") != 0 && strcmp(kind, "wiki") != 0) ||
+    bool cached = kind && strcmp(command, "client-read") == 0 && strcmp(kind, "cache") == 0;
+    if (!kind || (!cached && strcmp(kind, "inbox") != 0 && strcmp(kind, "wiki") != 0) ||
         !copy_slug(scope.project, project, NULL)) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -298,7 +357,7 @@ static esp_err_t submit_client(char *line)
         return ESP_ERR_INVALID_ARG;
     }
     storage_command_t operation = strcmp(command, "client-meta") == 0
-        ? STORAGE_CLIENT_META : STORAGE_CLIENT_READ;
+        ? STORAGE_CLIENT_META : cached ? STORAGE_CLIENT_CACHE : STORAGE_CLIENT_READ;
     return usb_storage_submit_client(operation, &client, &scope, record);
 }
 
@@ -327,6 +386,10 @@ static void submit_line(char *line)
             *digest++ = 0;
         }
         result = usb_storage_approve(id, digest);
+    } else if (strncmp(line, "health ", 7) == 0) {
+        result = submit_health(line + 7);
+    } else if (strncmp(line, "cache-add ", 10) == 0) {
+        result = upload_cache(line + 10);
     } else if (strcmp(line, "status") == 0) {
         result = usb_storage_submit(STORAGE_STATUS, NULL, 0);
     } else if (strncmp(line, "client-grant ", 13) == 0 || strncmp(line, "client-revoke ", 14) == 0 ||
@@ -389,7 +452,7 @@ static void submit_line(char *line)
              "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta, "
              "client-grant, client-revoke, client-find, client-read, client-meta, "
              "client-add, client-context, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
-             "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply");
+             "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add");
         return;
     }
 
@@ -421,6 +484,7 @@ void app_main(void)
             ((used >= 10 && memcmp(line, "inbox-add ", 10) == 0) ||
              (used >= 9 && memcmp(line, "wiki-add ", 9) == 0) ||
              (used >= 11 && memcmp(line, "client-add ", 11) == 0) ||
+             (used >= 10 && memcmp(line, "cache-add ", 10) == 0) ||
              (used >= 9 && memcmp(line, "nim-live ", 9) == 0))) {
             // Consume the LF before switching from the command header to its raw body.
             continue;
