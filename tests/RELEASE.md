@@ -58,8 +58,10 @@ synthetic identities and must be discarded after each test.
   to an independent 5 V supply. Power off the original computer, then verify
   a second authorized client can compile and restore context with
   `peer_check.py --restore-only`. Revoke the test grant and verify the denial.
-  The saved hotspot passed startup after UART reset and the Windows verifier
-  reported successful scoped context and byte-exact checkpoint restoration.
+  The owner confirmed that Windows verified scoped context and byte-exact
+  checkpoint restoration with the board powered solely by a 5 V power bank
+  and the original Mac off. After reconnecting UART, the synthetic grant was
+  revoked and its checkpoint request was denied.
   Repeat through the intended private VPN gateway from a separate network.
 - Restore a verified encrypted snapshot on independent media and boot from it.
   Verify the mounted vault encryption and credential lifecycle before storing
