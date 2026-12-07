@@ -11,8 +11,9 @@ enforce access, and retrieve context while the original computer is off.
 > **Current status:** The USB storage bench is built and verified on hardware.
 > The UART bench supports checksummed FAT32 records, structured report intake,
 > a source-linked wiki, project/topic search, duplicate detection, and software
-> mount/eject. Use synthetic data on a spare, backed-up drive. Authentication,
-> context compilation, networking, and AI integration are later milestones.
+> mount/eject. M3 adds a bench client access path with persistent project
+> grants and revocation. Use synthetic data on a spare, backed-up drive.
+> Context compilation, networking, and AI integration remain planned.
 
 ## Architecture
 
@@ -87,7 +88,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M0 Architecture migration | Revised architecture and verification baseline documented |
 | M1 Reliable persistent storage | FAT32 synthetic save, replay, reboot readback, independent checksum, safe eject, reconnect and export verified. Physical low space, sudden removal, and RGB color verification remain open. |
 | M2 Knowledge vault and offline engine | Structured inbox, filtered offline search, rebuildable source index, and immutable wiki history |
-| M3 Context compiler and memory firewall | Planned |
+| M3 Context compiler and memory firewall | Client credential, project scope, and revocation bench implemented. Context compilation and checkpoints are next. |
 | M4 NVIDIA NIM integration | Planned |
 | M5 Autonomous BrainKeeper | Planned |
 | M6 Knowledge health and intelligence cache | Planned |
@@ -289,6 +290,39 @@ To run the [full M2 hardware workflow](tests/hardware/vault_workflow.py), use
 the ESP-IDF Python environment and pass the actual UART port via `--port`.
 The test uses synthetic reports and wiki pages and leaves the drive ejected
 by software.
+
+### M3 client access bench
+
+The physically trusted UART console still provides the M1 and M2 owner
+commands. The `client-*` commands exercise the separate client authorization
+path. Project metadata is verified and checked before opening a protected
+source or wiki body. A record outside the client's project returns the same
+lookup response as an absent record.
+
+| Command | Purpose |
+|---|---|
+| `client-grant CLIENT PROJECT ROLE DIGEST` | Physical-owner command for a single-project grant or credential rotation. |
+| `client-revoke CLIENT` | Physical-owner command to remove a grant. |
+| `client-read CLIENT TOKEN KIND PROJECT ID` | Read permitted source or wiki bytes. |
+| `client-meta CLIENT TOKEN KIND PROJECT ID` | Read permitted record provenance. |
+| `client-find CLIENT TOKEN KIND PROJECT TOPIC TERM` | Return up to eight permitted matches from a bounded scan. Use `*` for any topic or to list without a keyword. |
+
+Use `inbox` or `wiki` as KIND. Roles are `read`, `contribute`, `maintain`,
+and `admin`. The protected routes in this checkpoint require read permission.
+A token is 32 cryptographically random bytes encoded as 64 lowercase hex
+characters. The grant takes the SHA-256 of that ASCII token. The ESP32 saves
+only the digest and scope in internal NVS. Keep the token on the client and
+never include it in terminal transcripts, command history, or Git. For bench
+testing, the harness generates its synthetic tokens in memory and revokes
+the grants before exiting.
+
+A client read or metadata request returns `CLIENT_BODY N`, exactly `N` bytes,
+and a success footer. Protected search ends with `CLIENT_FIND_END` and omits
+a global directory cursor. This first protected search covers one scan window
+of at most 32 entries. Use the [hardware client test](tests/hardware/client_scope.py)
+with the actual UART port to verify access and revocation across reboot.
+The physical bench remains synthetic-only. Protected contribution, scoped
+export, context compilation, and checkpoint restoration remain M3 work.
 
 ## Contributing
 

@@ -153,11 +153,73 @@ static esp_err_t submit_scoped(char *line)
     return usb_storage_submit_scoped(STORAGE_WIKI_HEAD, after, 0, &scope);
 }
 
+static esp_err_t submit_client(char *line)
+{
+    guard_client_t client = {0};
+    storage_scope_t scope = {0};
+    char *cursor;
+    const char *command = strtok_r(line, " ", &cursor);
+    const char *name = strtok_r(NULL, " ", &cursor);
+    if (!copy_slug(client.client, name, NULL)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (strcmp(command, "client-revoke") == 0) {
+        return strtok_r(NULL, " ", &cursor) ? ESP_ERR_INVALID_ARG :
+            usb_storage_submit_client(STORAGE_CLIENT_REVOKE, &client, NULL, NULL);
+    }
+    if (strcmp(command, "client-grant") == 0) {
+        const char *project = strtok_r(NULL, " ", &cursor);
+        const char *role = strtok_r(NULL, " ", &cursor);
+        const char *digest = strtok_r(NULL, " ", &cursor);
+        client.permissions = guard_role(role);
+        if (!copy_slug(client.project, project, NULL) || !client.permissions ||
+            !guard_valid_hex(digest) || strtok_r(NULL, " ", &cursor)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        strcpy(client.digest, digest);
+        return usb_storage_submit_client(STORAGE_CLIENT_GRANT, &client, NULL, NULL);
+    }
+
+    const char *token = strtok_r(NULL, " ", &cursor);
+    const char *kind = strtok_r(NULL, " ", &cursor);
+    const char *project = strtok_r(NULL, " ", &cursor);
+    if (!kind || (strcmp(kind, "inbox") != 0 && strcmp(kind, "wiki") != 0) ||
+        !copy_slug(scope.project, project, NULL)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (guard_digest(token, client.digest) != 0) {
+        puts("ERR 401 invalid client credential");
+        return ESP_OK;
+    }
+    scope.wiki = strcmp(kind, "wiki") == 0;
+    if (strcmp(command, "client-find") == 0) {
+        const char *topic = strtok_r(NULL, " ", &cursor);
+        const char *keyword = strtok_r(NULL, " ", &cursor);
+        if (!copy_slug(scope.topic, topic, "*") || !keyword || strtok_r(NULL, " ", &cursor)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        return usb_storage_submit_client(STORAGE_CLIENT_FIND, &client, &scope,
+                                         strcmp(keyword, "*") == 0 ? NULL : keyword);
+    }
+
+    const char *record = strtok_r(NULL, " ", &cursor);
+    if (!store_valid_id(record) || strtok_r(NULL, " ", &cursor)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    storage_command_t operation = strcmp(command, "client-meta") == 0
+        ? STORAGE_CLIENT_META : STORAGE_CLIENT_READ;
+    return usb_storage_submit_client(operation, &client, &scope, record);
+}
+
 static void submit_line(char *line)
 {
     esp_err_t result;
     if (strcmp(line, "status") == 0) {
         result = usb_storage_submit(STORAGE_STATUS, NULL, 0);
+    } else if (strncmp(line, "client-grant ", 13) == 0 || strncmp(line, "client-revoke ", 14) == 0 ||
+               strncmp(line, "client-read ", 12) == 0 || strncmp(line, "client-meta ", 12) == 0 ||
+               strncmp(line, "client-find ", 12) == 0) {
+        result = submit_client(line);
     } else if (strcmp(line, "mount") == 0) {
         result = usb_storage_submit(STORAGE_MOUNT, NULL, 0);
     } else if (strncmp(line, "inbox-add ", 10) == 0 || strncmp(line, "wiki-add ", 9) == 0) {
@@ -207,7 +269,8 @@ static void submit_line(char *line)
     } else {
         puts("Commands: status, mount, eject, save-demo [id], read <id>, export [offset], "
              "inbox-demo, inbox-add, inbox-read, inbox-meta, inbox-find, inbox-duplicate, "
-             "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta");
+             "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta, "
+             "client-grant, client-revoke, client-find, client-read, client-meta");
         return;
     }
 
@@ -247,6 +310,11 @@ void app_main(void)
             } else if (used) {
                 line[used] = 0;
                 submit_line(line);
+            }
+            // Credentials are never printed or copied into queued UART requests.
+            volatile char *clear = line;
+            for (size_t i = 0; i < used; ++i) {
+                clear[i] = 0;
             }
             used = 0;
             overflow = false;

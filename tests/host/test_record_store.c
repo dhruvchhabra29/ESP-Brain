@@ -1,3 +1,4 @@
+#include "brain_guard.h"
 #include "contribution.h"
 #include "record_store.h"
 #include "vault.h"
@@ -7,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static const char id[] = "00112233445566778899aabbccddeeff";
 static const char partial_id[] = "11111111111111111111111111111111";
@@ -201,6 +203,42 @@ static void test_inbox(const char *mount)
 static record_store_t wiki;
 static vault_index_t index_cache;
 
+static void test_guard(void)
+{
+    guard_db_t registry = {.version = GUARD_DB_VERSION};
+    guard_client_t entry = {.client = "reader", .project = "project-a", .permissions = GUARD_READ};
+    char token[GUARD_CREDENTIAL_LENGTH + 1], wrong[STORE_HASH_LENGTH + 1];
+    memset(token, 'a', GUARD_CREDENTIAL_LENGTH);
+    token[GUARD_CREDENTIAL_LENGTH] = 0;
+    assert(guard_digest(token, entry.digest) == 0);
+    token[0] = 'b';
+    assert(guard_digest(token, wrong) == 0);
+    assert(guard_authorize(&registry, "reader", entry.digest, "project-a", GUARD_READ) == EBADF);
+    assert(guard_grant(&registry, &entry) == 0 && guard_validate_db(&registry) == 0);
+    assert(guard_authorize(&registry, "reader", entry.digest, "project-a", GUARD_READ) == 0);
+    assert(guard_authorize(&registry, "reader", wrong, "project-a", GUARD_READ) == EBADF);
+    assert(guard_authorize(&registry, "reader", entry.digest, "project-b", GUARD_READ) == EACCES);
+    assert(guard_authorize(&registry, "reader", entry.digest, "project-a", GUARD_CONTRIBUTE) == EACCES);
+    strcpy(entry.client, "duplicate-client");
+    assert(guard_grant(&registry, &entry) == EEXIST);
+    strcpy(entry.client, "reader");
+    strcpy(entry.digest, wrong);
+    assert(guard_grant(&registry, &entry) == 0);
+    assert(guard_authorize(&registry, "reader", wrong, "project-a", GUARD_READ) == 0);
+    assert(guard_revoke(&registry, "reader") == 0);
+    assert(guard_authorize(&registry, "reader", wrong, "project-a", GUARD_READ) == EBADF);
+    registry.version = 99;
+    assert(guard_validate_db(&registry) == EILSEQ);
+}
+
+static int select_project_a(const unsigned char *metadata, size_t size, void *context)
+{
+    (void)context;
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    int error = vault_record_scope(metadata, size, project, topic);
+    return error ? -error : strcmp(project, "project-a") == 0;
+}
+
 static void test_vault(const char *mount)
 {
     static const char source[] = "# Bench report\nSynthetic fact about USB storage.\n";
@@ -274,6 +312,21 @@ static void test_vault(const char *mount)
     assert(vault_record_scope(wiki.provenance, record.provenance_size, project, topic) == 0);
     assert(strcmp(project, "project-a") == 0 && strcmp(topic, "storage") == 0);
 
+    // The out-of-scope body is absent. A protected scan must not try opening it.
+    char path[192];
+    snprintf(path, sizeof(path), "%s/%s/note.md", store.records, other);
+    assert(unlink(path) == 0);
+    output.length = 0;
+    assert(store_read_visible(&store, other, 0, select_project_a, collect, &output) == ENOENT);
+    assert(store_read_visible(&store, other, 1, select_project_a, collect, &output) == ENOENT);
+    assert(output.length == 0);
+    assert(store_read_visible(&store, first, 0, select_project_a, collect, &output) == 0);
+    assert(output.length == sizeof(source) - 1 && memcmp(output.bytes, source, output.length) == 0);
+    hits_t protected_hits = {0};
+    assert(store_find_visible(&store, "usb", select_project_a, collect_match, NULL, &protected_hits) == 0);
+    assert(protected_hits.count == 2);
+    create_file(path, source);
+
     char key[24];
     report.source_id = key;
     for (unsigned i = 0; i < VAULT_INDEX_LIMIT; ++i) {
@@ -287,6 +340,7 @@ static void test_vault(const char *mount)
     unsigned next;
     assert(store_find_keyword(&store, "absent", 0, collect_match, NULL, &hits, &next, &more) == 0);
     assert(hits.count == 0 && next == STORE_SEARCH_SCAN && more);
+
 }
 
 int main(int argc, char **argv)
@@ -360,5 +414,6 @@ int main(int argc, char **argv)
     snprintf(vault_mount, sizeof(vault_mount), "%s/vault", argv[1]);
     assert(mkdir(vault_mount, 0700) == 0);
     test_vault(vault_mount);
-    puts("record_store: SHA-256, readback, retry, recovery, export, corruption, headroom, interrupted saves, v2 contributions, source index, and wiki revision tests passed");
+    test_guard();
+    puts("record_store: SHA-256, readback, retry, recovery, export, corruption, headroom, interrupted saves, v2 contributions, source index, wiki revisions, and client guard tests passed");
 }

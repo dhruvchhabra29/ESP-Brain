@@ -161,7 +161,14 @@ static void record_path(const record_store_t *store, const char *id, int pending
     snprintf(out, PATH_LIMIT, "%s/%s%s", store->records, id, pending ? ".pending" : "");
 }
 
-static int verify(record_store_t *store, const char *id, int pending, store_record_t *record)
+static int valid_hash(const char *hash)
+{
+    return strspn(hash, "0123456789abcdef") == STORE_HASH_LENGTH &&
+           hash[STORE_HASH_LENGTH] == 0;
+}
+
+// Only metadata is opened here. Callers can select a project before opening note.md.
+static int verify_header(record_store_t *store, const char *id, int pending, store_record_t *record)
 {
     char path[PATH_LIMIT + 20], directory[PATH_LIMIT], manifest[MANIFEST_LIMIT];
     record_path(store, id, pending, directory);
@@ -175,26 +182,34 @@ static int verify(record_store_t *store, const char *id, int pending, store_reco
 
     snprintf(path, sizeof(path), "%s/manifest.json", directory);
     size_t manifest_size;
-    int error = read_file(path, manifest, sizeof(manifest), &manifest_size);
+    int error = read_file(path, manifest, sizeof(manifest) - 1, &manifest_size);
     if (error) {
         return error == ENOENT || error == EFBIG ? EILSEQ : error;
     }
-    snprintf(path, sizeof(path), "%s/note.md", directory);
-    size_t note_size;
-    error = read_file(path, store->scratch, sizeof(store->scratch), &note_size);
-    if (error) {
-        return error == ENOENT || error == EFBIG ? EILSEQ : error;
-    }
-    if (note_size == 0) {
+    manifest[manifest_size] = 0;
+    char prefix[80];
+    size_t prefix_size = (size_t)snprintf(prefix, sizeof(prefix),
+        "{\"schema_version\":%u,\"id\":\"%s\",\"size\":", store->has_provenance ? 2u : 1u, id);
+    if (manifest_size <= prefix_size || memcmp(manifest, prefix, prefix_size) != 0) {
         return EILSEQ;
     }
-
-    strcpy(record->id, id);
-    record->size = note_size;
-    error = store_sha256(store->scratch, note_size, record->sha256);
-    if (error) {
-        return error;
+    errno = 0;
+    char *after;
+    unsigned long size = strtoul(manifest + prefix_size, &after, 10);
+    static const char sha_field[] = ",\"sha256\":\"";
+    size_t field_size = sizeof(sha_field) - 1;
+    if (errno || !size || size > STORE_NOTE_LIMIT ||
+        (size_t)(manifest + manifest_size - after) < field_size + STORE_HASH_LENGTH ||
+        memcmp(after, sha_field, field_size) != 0) {
+        return EILSEQ;
     }
+    memcpy(record->sha256, after + field_size, STORE_HASH_LENGTH);
+    record->sha256[STORE_HASH_LENGTH] = 0;
+    if (!valid_hash(record->sha256)) {
+        return EILSEQ;
+    }
+    strcpy(record->id, id);
+    record->size = size;
     record->provenance_size = 0;
     record->provenance_sha256[0] = 0;
     if (store->has_provenance) {
@@ -216,6 +231,30 @@ static int verify(record_store_t *store, const char *id, int pending, store_reco
     size_t expected_size = render_manifest(record, expected);
     return manifest_size == expected_size && memcmp(manifest, expected, manifest_size) == 0
         ? 0 : EILSEQ;
+}
+
+static int verify_body(record_store_t *store, int pending, const store_record_t *record)
+{
+    char path[PATH_LIMIT + 20], directory[PATH_LIMIT];
+    record_path(store, record->id, pending, directory);
+    snprintf(path, sizeof(path), "%s/note.md", directory);
+    size_t size;
+    int error = read_file(path, store->scratch, sizeof(store->scratch), &size);
+    if (error == ENOENT || error == EFBIG || (!error && size != record->size)) {
+        return EILSEQ;
+    }
+    if (error) {
+        return error;
+    }
+    char hash[STORE_HASH_LENGTH + 1];
+    error = store_sha256(store->scratch, size, hash);
+    return error ? error : (strcmp(hash, record->sha256) == 0 ? 0 : EILSEQ);
+}
+
+static int verify(record_store_t *store, const char *id, int pending, store_record_t *record)
+{
+    int error = verify_header(store, id, pending, record);
+    return error ? error : verify_body(store, pending, record);
 }
 
 static int promote(record_store_t *store, const char *id)
@@ -467,6 +506,27 @@ int store_read_provenance(record_store_t *store, const char *id, store_record_t 
     return error ? error : sink(store->provenance, record->provenance_size, context);
 }
 
+int store_read_visible(record_store_t *store, const char *id, int metadata_only,
+                       store_select_t select, store_sink_t sink, void *context)
+{
+    if (!store->has_provenance || !store_valid_id(id) || !select || !sink) {
+        return EINVAL;
+    }
+    store_record_t record;
+    int error = verify_header(store, id, 0, &record);
+    if (error == EILSEQ || (!error && select(store->provenance, record.provenance_size, context) <= 0)) {
+        return ENOENT;
+    }
+    if (error) {
+        return error;
+    }
+    if (metadata_only) {
+        return sink(store->provenance, record.provenance_size, context);
+    }
+    error = verify_body(store, 0, &record);
+    return error ? error : sink(store->scratch, record.size, context);
+}
+
 int store_export(record_store_t *store, unsigned offset, store_sink_t sink, store_guard_t guard,
                  void *context, unsigned *next, int *more)
 {
@@ -561,9 +621,9 @@ static int contains_word(const unsigned char *bytes, size_t length, const char *
     return 0;
 }
 
-int store_find_filtered(record_store_t *store, const char *keyword, unsigned offset,
-                        store_select_t select, store_match_t match, store_guard_t guard,
-                        void *context, unsigned *next, int *more)
+static int find_page(record_store_t *store, const char *keyword, unsigned offset,
+                     store_select_t select, store_match_t match, store_guard_t guard,
+                     void *context, unsigned *next, int *more, int protected)
 {
     if ((keyword && !store_valid_keyword(keyword)) || !match || offset > UINT_MAX - STORE_SEARCH_SCAN) {
         return EINVAL;
@@ -598,19 +658,26 @@ int store_find_filtered(record_store_t *store, const char *keyword, unsigned off
             continue;
         }
         store_record_t record;
-        error = verify(store, id, 0, &record);
+        error = verify_header(store, id, 0, &record);
+        if (protected && (error == EILSEQ || error == ENOENT)) {
+            continue;
+        }
         if (error) {
             break;
         }
         if (select) {
             int selected = select(store->provenance, record.provenance_size, context);
-            if (selected < 0) {
+            if (selected < 0 && !protected) {
                 error = -selected;
                 break;
             }
-            if (!selected) {
+            if (selected <= 0) {
                 continue;
             }
+        }
+        error = verify_body(store, 0, &record);
+        if (error) {
+            break;
         }
         if (!keyword || contains_word(store->scratch, record.size, keyword)) {
             error = match(&record, context);
@@ -626,6 +693,24 @@ int store_find_filtered(record_store_t *store, const char *keyword, unsigned off
     return error;
 }
 
+
+int store_find_filtered(record_store_t *store, const char *keyword, unsigned offset,
+                        store_select_t select, store_match_t match, store_guard_t guard,
+                        void *context, unsigned *next, int *more)
+{
+    return find_page(store, keyword, offset, select, match, guard, context, next, more, 0);
+}
+
+int store_find_visible(record_store_t *store, const char *keyword, store_select_t select,
+                       store_match_t match, store_guard_t guard, void *context)
+{
+    if (!store->has_provenance || !select) {
+        return EINVAL;
+    }
+    unsigned next;
+    int more;
+    return find_page(store, keyword, 0, select, match, guard, context, &next, &more, 1);
+}
 
 int store_find_keyword(record_store_t *store, const char *keyword, unsigned offset,
                        store_match_t match, store_guard_t guard, void *context,

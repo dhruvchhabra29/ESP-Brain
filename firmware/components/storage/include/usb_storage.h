@@ -1,7 +1,7 @@
 #pragma once
 
 #include "esp_err.h"
-#include "contribution.h"
+#include "brain_guard.h"
 
 typedef enum {
     STORAGE_STATUS,
@@ -22,6 +22,11 @@ typedef enum {
     STORAGE_WIKI_READ,
     STORAGE_WIKI_PROVENANCE,
     STORAGE_WIKI_HEAD,
+    STORAGE_CLIENT_GRANT,
+    STORAGE_CLIENT_REVOKE,
+    STORAGE_CLIENT_READ,
+    STORAGE_CLIENT_META,
+    STORAGE_CLIENT_FIND,
 } storage_command_t;
 
 esp_err_t usb_storage_start(void);
@@ -52,3 +57,6 @@ esp_err_t usb_storage_submit_scoped(storage_command_t command, const char *value
 storage_upload_t *usb_storage_begin_upload(void);
 void usb_storage_cancel_upload(void);
 esp_err_t usb_storage_finish_upload(storage_command_t command);
+
+esp_err_t usb_storage_submit_client(storage_command_t command, const guard_client_t *client,
+                                    const storage_scope_t *scope, const char *value);

@@ -58,6 +58,10 @@ int store_read_provenance(record_store_t *store, const char *id, store_record_t 
                           store_sink_t sink, void *context);
 int store_read(record_store_t *store, const char *id, store_record_t *record,
                store_sink_t sink, void *context);
+int store_read_visible(record_store_t *store, const char *id, int metadata_only,
+                       store_select_t select, store_sink_t sink, void *context);
+int store_find_visible(record_store_t *store, const char *keyword, store_select_t select,
+                       store_match_t match, store_guard_t guard, void *context);
 int store_export(record_store_t *store, unsigned offset, store_sink_t sink, store_guard_t guard,
                  void *context, unsigned *next, int *more);
 int store_sha256(const void *data, size_t size, char hash[STORE_HASH_LENGTH + 1]);

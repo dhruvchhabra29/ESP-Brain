@@ -17,6 +17,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "guard_nvs.h"
 #include "led_strip.h"
 #include "sdkconfig.h"
 #include "usb/msc_host_vfs.h"
@@ -41,6 +42,7 @@ typedef struct {
     int64_t expires;
     char id[STORE_ID_LENGTH + 1];
     storage_scope_t scope;
+    guard_client_t client;
 } request_t;
 
 static const char *const state_names[] = {
@@ -73,6 +75,8 @@ static storage_state_t state;
 static unsigned mounted_epoch;
 static record_store_t store, inbox, wiki;
 static vault_index_t source_index;
+static guard_db_t clients;
+static bool clients_ready;
 static storage_upload_t upload;
 static atomic_bool upload_busy;
 static unsigned upload_generation;
@@ -304,6 +308,16 @@ static int uart_sink(const void *data, size_t size, void *context)
     return uart_write_bytes(UART_NUM_0, data, size) == (int)size ? 0 : EIO;
 }
 
+static int client_sink(const void *data, size_t size, void *context)
+{
+    int error = request_guard(context);
+    if (error) {
+        return error;
+    }
+    printf("CLIENT_BODY %zu\n", size);
+    return uart_sink(data, size, context);
+}
+
 static int uart_match(const store_record_t *record, void *context)
 {
     int error = request_guard(context);
@@ -358,10 +372,58 @@ static int save_wiki_revision(void)
     return result;
 }
 
+static void update_client(const request_t *request)
+{
+    if (!clients_ready) {
+        puts("ERR 503 client registry unavailable");
+        return;
+    }
+    guard_db_t updated = clients;
+    bool grant = request->command == STORAGE_CLIENT_GRANT;
+    int result = grant ? guard_grant(&updated, &request->client)
+                       : guard_revoke(&updated, request->client.client);
+    if (result) {
+        int code = result == ENOENT ? 404 : result == EEXIST ? 409 : result == ENOSPC ? 507 : 400;
+        printf("ERR %d client registry update rejected\n", code);
+        return;
+    }
+    if (guard_nvs_save(&updated) != ESP_OK) {
+        clients_ready = false;
+        puts("ERR 503 client registry commit failed");
+        return;
+    }
+    clients = updated;
+    printf("%s %s\n", grant ? "CLIENT_GRANTED" : "CLIENT_REVOKED", request->client.client);
+}
+
+static bool authorized_client(const request_t *request)
+{
+    if (!clients_ready) {
+        puts("ERR 503 client registry unavailable");
+        return false;
+    }
+    int result = guard_authorize(&clients, request->client.client, request->client.digest,
+                                 request->scope.project, GUARD_READ);
+    if (result == EBADF) {
+        puts("ERR 401 invalid client credential");
+    } else if (result) {
+        puts("ERR 403 project scope or permission denied");
+    }
+    return result == 0;
+}
+
 static void run_request(request_t *request)
 {
     if (request->command == STORAGE_STATUS) {
         printf("STATE %s\n", state_names[state]);
+        return;
+    }
+    if (request->command == STORAGE_CLIENT_GRANT || request->command == STORAGE_CLIENT_REVOKE) {
+        update_client(request);
+        return;
+    }
+    if ((request->command == STORAGE_CLIENT_READ || request->command == STORAGE_CLIENT_META ||
+         request->command == STORAGE_CLIENT_FIND) && !authorized_client(request)) {
         return;
     }
     if (request->generation != atomic_load(&generation) || media_guard(NULL) ||
@@ -510,6 +572,23 @@ static void run_request(request_t *request)
         }
         break;
     }
+    case STORAGE_CLIENT_READ:
+    case STORAGE_CLIENT_META:
+        result = store_read_visible(request->scope.wiki ? &wiki : &inbox, request->id,
+                                    request->command == STORAGE_CLIENT_META, select_scope,
+                                    client_sink, request);
+        if (!result && !media_guard(NULL)) {
+            printf("\nCLIENT_READ %s\n", request->id);
+        }
+        break;
+    case STORAGE_CLIENT_FIND:
+        result = store_find_visible(request->scope.wiki ? &wiki : &inbox,
+                                    request->id[0] ? request->id : NULL, select_scope,
+                                    uart_match, request_guard, request);
+        if (!result && !media_guard(NULL)) {
+            puts("CLIENT_FIND_END");
+        }
+        break;
     case STORAGE_EJECT:
         transition(DRAINING);
         if (unmount_volume()) {
@@ -520,6 +599,8 @@ static void run_request(request_t *request)
             result = EIO;
         }
         break;
+    case STORAGE_CLIENT_GRANT:
+    case STORAGE_CLIENT_REVOKE:
     case STORAGE_STATUS:
         break;
     }
@@ -607,6 +688,10 @@ static esp_err_t start_storage(void)
 esp_err_t usb_storage_start(void)
 {
     start_status_led();
+    clients_ready = guard_nvs_load(&clients) == ESP_OK;
+    if (!clients_ready) {
+        ESP_LOGW(TAG, "Client registry unavailable; client commands disabled");
+    }
     esp_err_t error = start_storage();
     if (error != ESP_OK) {
         transition(ERROR);
@@ -670,4 +755,23 @@ esp_err_t usb_storage_finish_upload(storage_command_t command)
         usb_storage_cancel_upload();
     }
     return error;
+}
+
+
+esp_err_t usb_storage_submit_client(storage_command_t command, const guard_client_t *client,
+                                    const storage_scope_t *scope, const char *value)
+{
+    request_t request = {
+        .command = command, .generation = atomic_load(&generation), .client = *client,
+    };
+    if (scope) {
+        request.scope = *scope;
+    }
+    if (value) {
+        if (!(command == STORAGE_CLIENT_FIND ? store_valid_keyword(value) : store_valid_id(value))) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        strcpy(request.id, value);
+    }
+    return enqueue(&request);
 }
