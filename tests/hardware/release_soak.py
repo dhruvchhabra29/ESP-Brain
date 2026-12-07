@@ -11,7 +11,8 @@ from vault_workflow import line_matching
 import serial
 
 
-METRICS = rb"METRICS uptime_ms=(\d+) internal_free=(\d+) internal_min=(\d+) psram_free=(\d+) psram_min=(\d+)"
+METRICS = (rb"METRICS uptime_ms=(\d+) internal_free=(\d+) internal_min=(\d+) "
+           rb"psram_free=(\d+) psram_min=(\d+) storage_stack_free=(\d+)")
 
 
 def main():
@@ -54,6 +55,7 @@ def main():
         "minimum_psram_free_since_boot": min(row[4] for row in samples),
         "median_internal_free_at_sample": int(statistics.median(row[1] for row in samples)),
         "median_psram_free_at_sample": int(statistics.median(row[3] for row in samples)),
+        "minimum_storage_stack_free_since_boot": min(row[5] for row in samples),
     }, indent=2))
 
 

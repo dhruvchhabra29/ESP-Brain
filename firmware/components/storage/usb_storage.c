@@ -6,7 +6,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "bootloader_random.h"
 #include "brain_cache.h"
 #include "brain_health.h"
 #include "brain_keeper.h"
@@ -33,6 +32,7 @@
 #define MOUNT_PATH "/usb"
 #define COMMAND_QUEUE_SIZE 4
 #define USB_QUEUE_SIZE 8
+#define STORAGE_STACK_BYTES (16 * 1024)
 #define COMMAND_EXPIRY_US (10 * 1000 * 1000LL)
 #define KEEPER_INTERVAL_US (15 * 1000 * 1000LL)
 
@@ -78,6 +78,7 @@ static const rgb_color_t state_colors[] = {
 
 static led_strip_handle_t status_led;
 static QueueHandle_t usb_events, requests;
+static TaskHandle_t storage_task;
 static atomic_uint generation, detach_epoch;
 static atomic_bool event_overflow;
 static msc_host_device_handle_t device;
@@ -317,10 +318,8 @@ static void demo_id(char id[STORE_ID_LENGTH + 1])
 {
     static const char hex[] = "0123456789abcdef";
     unsigned char random[STORE_ID_LENGTH / 2];
-    // The bench has no ADC, Wi-Fi or Bluetooth users.
-    bootloader_random_enable();
+    // Record IDs use collision checks. Client credentials use host-generated entropy.
     esp_fill_random(random, sizeof(random));
-    bootloader_random_disable();
     for (size_t i = 0; i < sizeof(random); ++i) {
         id[i * 2] = hex[random[i] >> 4];
         id[i * 2 + 1] = hex[random[i] & 15];
@@ -1128,12 +1127,17 @@ static esp_err_t start_storage(void)
         return error;
     }
     transition(DISCONNECTED);
-    if (xTaskCreate(storage_worker, "usb_storage", 8192, NULL, 4, NULL) != pdPASS) {
+    if (xTaskCreate(storage_worker, "usb_storage", STORAGE_STACK_BYTES, NULL, 4, &storage_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "Waiting for a USB drive. Free heap=%zu PSRAM=%zu",
              heap_caps_get_free_size(MALLOC_CAP_8BIT), heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
     return ESP_OK;
+}
+
+unsigned usb_storage_stack_free(void)
+{
+    return storage_task ? (unsigned)uxTaskGetStackHighWaterMark(storage_task) : 0;
 }
 
 esp_err_t usb_storage_start(void)

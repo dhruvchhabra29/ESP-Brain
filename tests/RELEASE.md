@@ -35,7 +35,7 @@ synthetic identities and must be discarded after each test.
 5. Run `tests/benchmarks/retrieval.py` and record corpus, coverage and result
    bytes for keyword mode, hybrid mode and the host baselines.
 6. Run `release_soak.py --port PORT --seconds 180` or longer. Record actual
-   elapsed time, operation count and free-heap low-water marks. A short soak
+   elapsed time, operation count, free-heap and storage-worker stack low-water marks. A short soak
    does not establish unattended stability or power efficiency.
 
 ## Deployment gates

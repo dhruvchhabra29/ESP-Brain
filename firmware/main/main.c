@@ -383,12 +383,12 @@ static void submit_line(char *line)
         nim_bench_status();
         return;
     } else if (strcmp(line, "metrics") == 0) {
-        printf("METRICS uptime_ms=%lld internal_free=%zu internal_min=%zu psram_free=%zu psram_min=%zu\n",
+        printf("METRICS uptime_ms=%lld internal_free=%zu internal_min=%zu psram_free=%zu psram_min=%zu storage_stack_free=%u\n",
                (long long)(esp_timer_get_time() / 1000),
                heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
-               heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+               heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), usb_storage_stack_free());
         return;
     } else if (strcmp(line, "nim-mock") == 0) {
         result = start_nim_probe(NULL);

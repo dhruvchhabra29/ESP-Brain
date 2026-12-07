@@ -45,6 +45,7 @@ typedef enum {
 } storage_command_t;
 
 esp_err_t usb_storage_start(void);
+unsigned usb_storage_stack_free(void);
 esp_err_t usb_storage_submit(storage_command_t command, const char *id, unsigned offset);
 esp_err_t usb_storage_approve(const char *id, const char *digest);
 
