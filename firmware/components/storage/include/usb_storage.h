@@ -56,6 +56,7 @@ typedef struct {
     unsigned budget;
     int json;
     int history;
+    int hybrid;
     char from_date[11];
     char to_date[11];
 } storage_scope_t;

@@ -15,7 +15,11 @@ typedef struct {
     size_t budget; // ASCII output: byte and character counts are equal.
     int json;
     int history;
+    int hybrid;
 } context_query_t;
+
+#define CONTEXT_HYBRID_QUERY_LIMIT 32
+int context_valid_hybrid_query(const char *query);
 
 int context_compile(record_store_t *inbox, record_store_t *wiki, const context_query_t *query,
                     store_guard_t guard, void *context, char *output, size_t capacity,

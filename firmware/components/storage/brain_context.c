@@ -9,6 +9,9 @@
 
 #define CONTEXT_SOURCES 6
 #define EXCERPT_LIMIT 160
+#define TRIGRAM_BINS 128
+#define HYBRID_TERMS 4
+#define HYBRID_SCAN_PAGES 4
 
 typedef struct {
     char id[STORE_ID_LENGTH + 1];
@@ -29,6 +32,9 @@ typedef struct {
     unsigned count;
     int wiki;
     char date[11];
+    uint8_t trigrams[TRIGRAM_BINS];
+    char terms[HYBRID_TERMS][CONTEXT_HYBRID_QUERY_LIMIT + 1];
+    unsigned term_count;
 } scan_t;
 
 static int eligible(const store_record_t *record, const unsigned char *metadata,
@@ -72,6 +78,59 @@ static unsigned char lower_ascii(unsigned char value)
     return value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value;
 }
 
+static int term_character(unsigned char value)
+{
+    value = lower_ascii(value);
+    return (value >= 'a' && value <= 'z') || (value >= '0' && value <= '9') || value == '-' || value == '_';
+}
+
+int context_valid_hybrid_query(const char *query)
+{
+    if (!query || !*query || strnlen(query, CONTEXT_HYBRID_QUERY_LIMIT + 1) > CONTEXT_HYBRID_QUERY_LIMIT) {
+        return 0;
+    }
+    unsigned terms = 1;
+    for (const char *at = query; *at; ++at) {
+        if (*at == ' ' && at != query && term_character((unsigned char)at[1])) {
+            if (++terms > HYBRID_TERMS) {
+                return 0;
+            }
+        } else if (!term_character((unsigned char)*at)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void features(const unsigned char *text, size_t size, uint8_t bins[TRIGRAM_BINS])
+{
+    unsigned first = ' ', second = ' ';
+    for (size_t i = 0; i <= size; ++i) {
+        unsigned current = i < size && term_character(text[i]) ? lower_ascii(text[i]) : ' ';
+        if (current == ' ' && second == ' ') {
+            continue;
+        }
+        unsigned bucket = (first * 109 + second * 43 + current * 31) % TRIGRAM_BINS;
+        if (bins[bucket] < 4) {
+            ++bins[bucket];
+        }
+        first = second;
+        second = current;
+    }
+}
+
+static void parse_hybrid_terms(scan_t *scan)
+{
+    const char *query = scan->query->keyword;
+    features((const unsigned char *)query, strlen(query), scan->trigrams);
+    const char *from = query;
+    do {
+        size_t size = strcspn(from, " ");
+        memcpy(scan->terms[scan->term_count++], from, size);
+        from += size;
+    } while (*from++);
+}
+
 static void extract(const unsigned char *body, size_t size, const char *keyword, candidate_t *item)
 {
     size_t start = 0;
@@ -112,6 +171,31 @@ static int ranked_before(const candidate_t *left, const candidate_t *right)
     return chronological ? chronological > 0 : strcmp(left->id, right->id) < 0;
 }
 
+static unsigned hybrid_rank(const scan_t *scan, const unsigned char *body, size_t size, const char **excerpt)
+{
+    unsigned lexical = 0;
+    for (unsigned i = 0; i < scan->term_count; ++i) {
+        candidate_t item = {0};
+        extract(body, size, scan->terms[i], &item);
+        if (item.score) {
+            if (!lexical) {
+                *excerpt = scan->terms[i];
+            }
+            lexical += 256 + (item.score > 32 ? 32 : item.score);
+        }
+    }
+    uint8_t bins[TRIGRAM_BINS] = {0};
+    features(body, size, bins);
+    unsigned overlap = 0, union_count = 0;
+    for (unsigned i = 0; i < TRIGRAM_BINS; ++i) {
+        unsigned a = scan->trigrams[i], b = bins[i];
+        overlap += a < b ? a : b;
+        union_count += a > b ? a : b;
+    }
+    unsigned similarity = union_count ? overlap * 256 / union_count : 0;
+    return lexical || similarity >= 24 ? lexical + similarity : 0;
+}
+
 static int collect_candidate(const store_record_t *record, void *context)
 {
     scan_t *scan = context;
@@ -119,7 +203,17 @@ static int collect_candidate(const store_record_t *record, void *context)
     strcpy(entry.id, record->id);
     strcpy(entry.hash, record->sha256);
     strcpy(entry.date, scan->date);
-    extract(scan->collection->scratch, record->size, scan->query->keyword, &entry);
+    const char *excerpt = scan->query->keyword;
+    if (scan->query->hybrid) {
+        unsigned score = hybrid_rank(scan, scan->collection->scratch, record->size, &excerpt);
+        if (!score) {
+            return 0;
+        }
+        extract(scan->collection->scratch, record->size, excerpt, &entry);
+        entry.score = score * 2 + (unsigned)entry.wiki;
+    } else {
+        extract(scan->collection->scratch, record->size, excerpt, &entry);
+    }
 
     unsigned count = scan->count;
     for (unsigned i = 0; i < count; ++i) {
@@ -149,6 +243,41 @@ static int collect_candidate(const store_record_t *record, void *context)
     return 0;
 }
 
+static int hybrid_candidate(const store_record_t *entry, void *context)
+{
+    scan_t *scan = context;
+    store_record_t record;
+    int error = store_inspect_header(scan->collection, entry->id, &record);
+    if (error) {
+        return error == ENOENT || error == EILSEQ ? 0 : error;
+    }
+    int selected = eligible(&record, scan->collection->provenance, record.provenance_size, scan);
+    if (selected <= 0) {
+        return -selected;
+    }
+    error = store_inspect(scan->collection, entry->id, &record);
+    return error ? error : collect_candidate(&record, scan);
+}
+
+static int scan_collection(scan_t *scan)
+{
+    if (!scan->query->hybrid) {
+        return store_find_visible(scan->collection, scan->query->keyword, eligible, collect_candidate, scan_guard, scan);
+    }
+    unsigned offset = 0;
+    int more = 1;
+    for (unsigned page = 0; page < HYBRID_SCAN_PAGES && more; ++page) {
+        unsigned next;
+        int error = store_list_ids(scan->collection, offset, STORE_SEARCH_SCAN, hybrid_candidate,
+                                   scan_guard, scan, &next, &more);
+        if (error) {
+            return error;
+        }
+        offset = next;
+    }
+    return 0;
+}
+
 static void escape_json(const char *text, char *output)
 {
     while (*text) {
@@ -169,7 +298,8 @@ static int render(const scan_t *scan, char *output, size_t *size)
     if (query->json) {
         written = snprintf(output, limit + 1,
                           "{\"schema_version\":1,\"project\":\"%s\",\"mode\":\"%s\","
-                          "\"coverage\":\"bounded\",\"sources\":[", query->project, mode);
+                          "\"coverage\":\"bounded\"%s,\"sources\":[", query->project, mode,
+                          query->hybrid ? ",\"ranking\":\"hybrid-trigram-v1\"" : "");
     } else {
         written = snprintf(output, limit + 1, "# Context for %s\n\nMode: %s. Bounded source scan.\n",
                            query->project, mode);
@@ -222,7 +352,8 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
 {
     if (!query || !contribution_valid_identifier(query->project) ||
         (query->topic && !contribution_valid_identifier(query->topic)) ||
-        (query->keyword && !store_valid_keyword(query->keyword)) ||
+        (query->hybrid ? !context_valid_hybrid_query(query->keyword) :
+                         (query->keyword && !store_valid_keyword(query->keyword))) ||
         !contribution_valid_date(query->from_date) || !contribution_valid_date(query->to_date) ||
         (query->from_date && query->to_date && strcmp(query->from_date, query->to_date) > 0) ||
         query->budget < CONTEXT_MIN_BUDGET || query->budget > CONTEXT_MAX_BUDGET ||
@@ -230,13 +361,16 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
         return EINVAL;
     }
     scan_t scan = {.query = query, .collection = inbox, .inbox = inbox, .guard = guard, .context = context};
-    int error = store_find_visible(inbox, query->keyword, eligible, collect_candidate, scan_guard, &scan);
+    if (query->hybrid) {
+        parse_hybrid_terms(&scan);
+    }
+    int error = scan_collection(&scan);
     if (error) {
         return error;
     }
     scan.collection = wiki;
     scan.wiki = 1;
-    error = store_find_visible(wiki, query->keyword, eligible, collect_candidate, scan_guard, &scan);
+    error = scan_collection(&scan);
     return error ? error : render(&scan, output, size);
 }
 

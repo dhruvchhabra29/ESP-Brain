@@ -468,6 +468,16 @@ static void test_health_cache(const char *mount)
     assert(contribution_save(&inbox, &report, ample_space, NULL, NULL, &source, &replayed) == 0);
     vault_revision_t revision = {{"health", "testing", "lint"}, NULL, source.id, "page", 4};
     assert(vault_wiki_save(&wiki, &inbox, &revision, ample_space, NULL, NULL, &page, &replayed) == 0);
+    assert(context_valid_hybrid_query("evidence source"));
+    assert(!context_valid_hybrid_query("evidence  source"));
+    assert(!context_valid_hybrid_query(" a"));
+    assert(!context_valid_hybrid_query("a b c d e"));
+    char package[1025];
+    size_t length;
+    const context_query_t hybrid = {.project = "health", .topic = "testing", .keyword = "new evidence",
+        .budget = 1024, .json = 1, .hybrid = 1};
+    assert(context_compile(&inbox, &wiki, &hybrid, NULL, NULL, package, sizeof(package), &length) == 0);
+    assert(strstr(package, "hybrid-trigram-v1") && strstr(package, source.id));
     keeper_t keeper = {&inbox, &wiki, NULL, ample_space, NULL, NULL};
     brain_health_t health;
     assert(brain_health_scan(&keeper, 1, 0, "2024-04-30", 60, &health) == 0);

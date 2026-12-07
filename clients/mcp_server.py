@@ -21,6 +21,7 @@ TOOLS = {
         "topic": {"type": "string"}, "keyword": {"type": "string"},
         "budget": {"type": "integer", "minimum": 256, "maximum": 4096},
         "history": {"type": "boolean"},
+        "hybrid": {"type": "boolean"},
     }),
     "brain_search": ("search", "Find authorized inbox or wiki records", {
         "topic": {"type": "string"}, "keyword": {"type": "string"},

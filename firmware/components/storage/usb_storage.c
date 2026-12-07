@@ -585,6 +585,7 @@ static int compile_client_context(request_t *request)
         .budget = request->scope.budget,
         .json = request->scope.json,
         .history = request->scope.history,
+        .hybrid = request->scope.hybrid,
         .from_date = request->scope.from_date[0] ? request->scope.from_date : NULL,
         .to_date = request->scope.to_date[0] ? request->scope.to_date : NULL,
     };
@@ -738,6 +739,7 @@ static int storage_exchange(request_t *request)
     const context_query_t query = {
         .project = scope->project, .topic = scope->topic[0] ? scope->topic : NULL,
         .keyword = selector, .budget = scope->budget, .json = scope->json, .history = scope->history,
+        .hybrid = scope->hybrid,
         .from_date = scope->from_date[0] ? scope->from_date : NULL,
         .to_date = scope->to_date[0] ? scope->to_date : NULL,
     };
@@ -1236,7 +1238,11 @@ esp_err_t usb_storage_submit_client(storage_command_t command, const guard_clien
     if (value) {
         bool keyword = command == STORAGE_CLIENT_FIND || command == STORAGE_CLIENT_CONTEXT ||
                        command == STORAGE_CLIENT_CHECKPOINT;
-        if (!(keyword ? store_valid_keyword(value) : store_valid_id(value))) {
+        bool valid = keyword ? store_valid_keyword(value) : store_valid_id(value);
+        if (keyword && request.scope.hybrid) {
+            valid = context_valid_hybrid_query(value);
+        }
+        if (!valid) {
             return ESP_ERR_INVALID_ARG;
         }
         strcpy(request.id, value);

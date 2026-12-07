@@ -95,7 +95,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M6 Knowledge health and intelligence cache | Deterministic paged lint, evidence-date ranking and a scoped revision-bound cache |
 | M7 Dashboard, independent access and recovery | On-device HTTPS hotspot and dashboard, with encrypted host snapshots. Remote and at-rest deployment gates remain. |
 | M8 Automatic collection and cross-AI integration | Scoped REST client, reviewed reports, durable Git cursor and read-only MCP bridge |
-| M9 Advanced retrieval | Planned |
+| M9 Advanced retrieval | Optional bounded lexical and character-trigram ranking, benchmarked on ESP32-S3 |
 | M10 Hardware validation and release | Planned |
 
 The release demonstration will ingest a Codex report, preserve its source
@@ -495,6 +495,24 @@ They work without a provider account. The MCP bridge serves the documented
 2025-11-25 stdio protocol. Test coverage uses a synthetic HTTPS server with
 certificate verification and permission failures. Commercial application
 connections require separate verification. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+
+### M9 optional hybrid retrieval
+
+The keyword engine remains the default. For up to four ASCII terms in a
+32-character query, use `client-hybrid` with terms separated by `+`, or pass
+`"hybrid":true` with a space-separated keyword string to REST context.
+Hybrid mode scores lexical matches and fixed 128-bin quantized character
+trigrams. It computes features from authorized canonical records as it scans,
+up to 128 directory entries per collection. It uses no external embeddings,
+vector store or API. Source hashes, history controls and budgets still apply.
+
+`python tests/benchmarks/retrieval.py --port PORT` runs three synthetic
+queries on the device, plus host SQLite full-text search and a simple host
+catalog filter. Host timings begin after mounting and indexing. Device
+timings include UART transfer. Keyword and hybrid runs use different query
+terms and scan coverage. This comparison measures both complete workflows.
+The fixture does not represent large-corpus performance, human retrieval
+time or savings under a model-specific tokenizer.
 
 ## Contributing
 

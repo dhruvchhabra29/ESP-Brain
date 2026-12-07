@@ -256,7 +256,8 @@ static esp_err_t submit_context(char *line)
 {
     char *cursor;
     const char *command = strtok_r(line, " ", &cursor);
-    bool compile = strcmp(command, "client-context") == 0;
+    bool hybrid = strcmp(command, "client-hybrid") == 0;
+    bool compile = hybrid || strcmp(command, "client-context") == 0;
     bool restore = strcmp(command, "client-restore") == 0;
     const char *name = strtok_r(NULL, " ", &cursor);
     const char *token = strtok_r(NULL, " ", &cursor);
@@ -280,7 +281,7 @@ static esp_err_t submit_context(char *line)
         return usb_storage_submit_client(STORAGE_CLIENT_RESTORE, &client, &scope,
                                          strcmp(record, "latest") == 0 ? NULL : record);
     }
-    const char *keyword = strtok_r(NULL, " ", &cursor);
+    char *keyword = strtok_r(NULL, " ", &cursor);
     const char *format = strtok_r(NULL, " ", &cursor);
     const char *limit = strtok_r(NULL, " ", &cursor);
     const char *mode = strtok_r(NULL, " ", &cursor);
@@ -300,6 +301,17 @@ static esp_err_t submit_context(char *line)
     scope.budget = (unsigned)budget;
     scope.json = strcmp(format, "json") == 0;
     scope.history = strcmp(mode, "history") == 0;
+    scope.hybrid = hybrid;
+    if (hybrid) {
+        for (char *at = keyword; *at; ++at) {
+            if (*at == '+') {
+                *at = ' ';
+            }
+        }
+        if (!context_valid_hybrid_query(keyword)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
     return usb_storage_submit_client(compile ? STORAGE_CLIENT_CONTEXT : STORAGE_CLIENT_CHECKPOINT,
                                      &client, &scope, strcmp(keyword, "*") == 0 ? NULL : keyword);
 }
@@ -427,7 +439,7 @@ static void submit_line(char *line)
         result = submit_client(line);
     } else if (strcmp(line, "mount") == 0) {
         result = usb_storage_submit(STORAGE_MOUNT, NULL, 0);
-    } else if (strncmp(line, "client-context ", 15) == 0 ||
+    } else if (strncmp(line, "client-context ", 15) == 0 || strncmp(line, "client-hybrid ", 14) == 0 ||
                strncmp(line, "client-checkpoint ", 18) == 0 || strncmp(line, "client-restore ", 15) == 0) {
         result = submit_context(line);
     } else if (strncmp(line, "inbox-add ", 10) == 0 || strncmp(line, "wiki-add ", 9) == 0 ||
@@ -480,7 +492,7 @@ static void submit_line(char *line)
              "inbox-demo, inbox-add, inbox-read, inbox-meta, inbox-find, inbox-duplicate, "
              "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta, "
              "client-grant, client-revoke, client-find, client-read, client-meta, "
-             "client-add, client-context, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
+             "client-add, client-context, client-hybrid, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
              "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, "
              "link-start, link-stop, link-status");
         return;
