@@ -1,3 +1,4 @@
+#include "brain_context.h"
 #include "brain_guard.h"
 #include "contribution.h"
 #include "record_store.h"
@@ -231,12 +232,80 @@ static void test_guard(void)
     assert(guard_validate_db(&registry) == EILSEQ);
 }
 
-static int select_project_a(const unsigned char *metadata, size_t size, void *context)
+static int select_project_a(const store_record_t *record, const unsigned char *metadata,
+                            size_t size, void *context)
 {
+    (void)record;
     (void)context;
     char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
     int error = vault_record_scope(metadata, size, project, topic);
     return error ? -error : strcmp(project, "project-a") == 0;
+}
+
+static void test_context(const char *mount, const char *initial, const char *latest,
+                         const char *preferred, const char *foreign)
+{
+    static record_store_t checkpoints;
+    char text[CONTEXT_MAX_BUDGET + 1], saved[CONTEXT_MAX_BUDGET + 1];
+    context_query_t query = {.project = "project-a", .topic = "storage", .json = 1,
+                             .budget = CONTEXT_MAX_BUDGET};
+    size_t size;
+    assert(context_compile(&store, &wiki, &query, NULL, NULL, text, sizeof(text), &size) == 0);
+    assert(size == strlen(text) && strstr(text, latest) && !strstr(text, initial) && !strstr(text, foreign));
+    assert(strstr(text, "Second draft") && strstr(text, "\"coverage\":\"bounded\""));
+    assert(strstr(text, preferred) && strstr(text, "2026-12-06"));
+    assert(store_open_checkpoints(&checkpoints, mount) == 0);
+    assert(context_checkpoint_latest(&checkpoints, query.project, query.topic, NULL, NULL, &record) == ENOENT);
+    assert(context_checkpoint_save(&checkpoints, &query, text, size, ample_space, NULL, NULL,
+                                   &record, &replayed) == 0 && !replayed);
+    strcpy(saved, text);
+    char first[STORE_ID_LENGTH + 1], second[STORE_ID_LENGTH + 1];
+    strcpy(first, record.id);
+    assert(context_checkpoint_save(&checkpoints, &query, text, size, ample_space, NULL, NULL,
+                                   &record, &replayed) == 0 && replayed);
+    assert(strcmp(record.id, first) == 0);
+
+    query.history = 1;
+    query.json = 0;
+    assert(context_compile(&store, &wiki, &query, NULL, NULL, text, sizeof(text), &size) == 0);
+    assert(strstr(text, "First draft") && strstr(text, "Second draft") && !strstr(text, foreign));
+    assert(context_checkpoint_save(&checkpoints, &query, text, size, ample_space, NULL, NULL,
+                                   &record, &replayed) == 0 && !replayed);
+    strcpy(second, record.id);
+    assert(store_open_checkpoints(&checkpoints, mount) == 0);
+    assert(context_checkpoint_latest(&checkpoints, query.project, query.topic, NULL, NULL, &record) == 0);
+    assert(strcmp(record.id, second) == 0);
+    output_t output = {0};
+    assert(store_read_visible(&checkpoints, first, 0, select_project_a, collect, &output) == 0);
+    assert(strcmp(saved, output.bytes) == 0);
+    assert(context_checkpoint_latest(&checkpoints, "project-b", query.topic, NULL, NULL, &record) == ENOENT);
+
+    query.json = 1;
+    query.budget = CONTEXT_MIN_BUDGET;
+    assert(context_compile(&store, &wiki, &query, NULL, NULL, text, sizeof(text), &size) == 0);
+    assert(size <= CONTEXT_MIN_BUDGET && strstr(text, "\"budget_truncated\":true"));
+    query.budget = CONTEXT_MIN_BUDGET - 1;
+    assert(context_compile(&store, &wiki, &query, NULL, NULL, text, sizeof(text), &size) == EINVAL);
+    query.budget = CONTEXT_MAX_BUDGET;
+    query.from_date = "2026-01-01";
+    assert(context_compile(&store, &wiki, &query, NULL, NULL, text, sizeof(text), &size) == 0);
+    assert(strstr(text, preferred) && !strstr(text, initial) && !strstr(text, latest));
+    query.from_date = "2028-02-29";
+    assert(context_compile(&store, &wiki, &query, NULL, NULL, text, sizeof(text), &size) == 0);
+    assert(strstr(text, "\"sources\":[]"));
+
+    query.from_date = NULL;
+    query.topic = "capacity";
+    for (unsigned i = 0; i < CONTEXT_CHECKPOINT_LIMIT; ++i) {
+        int length = snprintf(text, sizeof(text), "snapshot %u", i);
+        assert(context_checkpoint_save(&checkpoints, &query, text, (size_t)length, ample_space,
+                                       NULL, NULL, &record, &replayed) == 0 && !replayed);
+    }
+    strcpy(second, record.id);
+    assert(context_checkpoint_save(&checkpoints, &query, "overflow", 8, ample_space,
+                                   NULL, NULL, &record, &replayed) == ENOSPC);
+    assert(context_checkpoint_latest(&checkpoints, query.project, query.topic, NULL, NULL, &record) == 0);
+    assert(strcmp(second, record.id) == 0);
 }
 
 static void test_vault(const char *mount)
@@ -244,7 +313,7 @@ static void test_vault(const char *mount)
     static const char source[] = "# Bench report\nSynthetic fact about USB storage.\n";
     contribution_t report = {
         .project_id = "project-a", .topic = "storage", .contributor = "fixture",
-        .source_id = "report-a", .title = "Bench report",
+        .source_id = "report-a", .title = "Bench report", .evidence_date = "2024-02-28",
         .source = source, .source_size = sizeof(source) - 1,
     };
     assert(store_open_inbox(&store, mount) == 0);
@@ -253,6 +322,7 @@ static void test_vault(const char *mount)
     assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
     strcpy(first, record.id);
     report.source_id = "report-b";
+    report.evidence_date = "2026-12-06";
     assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
     strcpy(second, record.id);
     report.project_id = "project-b";
@@ -311,6 +381,7 @@ static void test_vault(const char *mount)
     assert(strstr(output.bytes, initial) && strstr(output.bytes, first));
     assert(vault_record_scope(wiki.provenance, record.provenance_size, project, topic) == 0);
     assert(strcmp(project, "project-a") == 0 && strcmp(topic, "storage") == 0);
+    test_context(mount, initial, latest, second, other);
 
     // The out-of-scope body is absent. A protected scan must not try opening it.
     char path[192];
@@ -415,5 +486,5 @@ int main(int argc, char **argv)
     assert(mkdir(vault_mount, 0700) == 0);
     test_vault(vault_mount);
     test_guard();
-    puts("record_store: SHA-256, readback, retry, recovery, export, corruption, headroom, interrupted saves, v2 contributions, source index, wiki revisions, and client guard tests passed");
+    puts("record_store: SHA-256, readback, retry, recovery, export, corruption, headroom, interrupted saves, v2 contributions, source index, wiki revisions, client guard, context budgets, and checkpoint tests passed");
 }

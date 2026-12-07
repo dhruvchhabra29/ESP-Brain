@@ -73,7 +73,8 @@ static msc_host_device_handle_t device;
 static msc_host_vfs_handle_t volume;
 static storage_state_t state;
 static unsigned mounted_epoch;
-static record_store_t store, inbox, wiki;
+static record_store_t store, inbox, wiki, checkpoints;
+static char context_output[CONTEXT_MAX_BUDGET + 1];
 static vault_index_t source_index;
 static guard_db_t clients;
 static bool clients_ready;
@@ -235,6 +236,12 @@ static void mount_volume(void)
     if (!result) {
         result = recover_collection(&wiki, "wiki");
     }
+    if (!result) {
+        result = store_open_checkpoints(&checkpoints, MOUNT_PATH);
+    }
+    if (!result) {
+        result = recover_collection(&checkpoints, "checkpoints");
+    }
     if (result) {
         ESP_LOGE(TAG, "Storage initialization failed: errno=%d", result);
         unmount_volume();
@@ -327,8 +334,10 @@ static int uart_match(const store_record_t *record, void *context)
     return printf("MATCH %s %s %zu\n", record->id, record->sha256, record->size) < 0 ? EIO : 0;
 }
 
-static int select_scope(const unsigned char *metadata, size_t size, void *context)
+static int select_scope(const store_record_t *record, const unsigned char *metadata,
+                        size_t size, void *context)
 {
+    (void)record;
     const request_t *request = context;
     char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
     int error = vault_record_scope(metadata, size, project, topic);
@@ -402,14 +411,87 @@ static bool authorized_client(const request_t *request)
         puts("ERR 503 client registry unavailable");
         return false;
     }
+    guard_permission_t action = GUARD_READ;
+    if (request->command == STORAGE_CLIENT_ADD) {
+        action = GUARD_CONTRIBUTE;
+    } else if (request->command == STORAGE_CLIENT_CHECKPOINT) {
+        action = GUARD_READ | GUARD_CONTRIBUTE;
+    }
     int result = guard_authorize(&clients, request->client.client, request->client.digest,
-                                 request->scope.project, GUARD_READ);
+                                 request->scope.project, action);
     if (result == EBADF) {
         puts("ERR 401 invalid client credential");
     } else if (result) {
         puts("ERR 403 project scope or permission denied");
     }
     return result == 0;
+}
+
+static int compile_client_context(request_t *request)
+{
+    const context_query_t query = {
+        .project = request->scope.project,
+        .topic = request->scope.topic[0] ? request->scope.topic : NULL,
+        .keyword = request->id[0] ? request->id : NULL,
+        .budget = request->scope.budget,
+        .json = request->scope.json,
+        .history = request->scope.history,
+        .from_date = request->scope.from_date[0] ? request->scope.from_date : NULL,
+        .to_date = request->scope.to_date[0] ? request->scope.to_date : NULL,
+    };
+    size_t size;
+    int result = context_compile(&inbox, &wiki, &query, request_guard, request,
+                                 context_output, sizeof(context_output), &size);
+    if (result) {
+        return result;
+    }
+    if (request->command == STORAGE_CLIENT_CONTEXT) {
+        result = client_sink(context_output, size, request);
+        if (!result && !media_guard(NULL)) {
+            puts("\nCONTEXT");
+        }
+        return result;
+    }
+    result = request_guard(request);
+    if (result) {
+        return result;
+    }
+    store_record_t record;
+    int replayed;
+    result = context_checkpoint_save(&checkpoints, &query, context_output, size,
+                                     available_bytes, request_guard, request, &record, &replayed);
+    if (!result && !media_guard(NULL)) {
+        printf("%s %s %s %zu\n", replayed ? "CHECKPOINT_REPLAY" : "CHECKPOINT_SAVED",
+               record.id, record.sha256, record.size);
+    }
+    return result;
+}
+
+static int restore_client_context(request_t *request)
+{
+    const char *id = request->id;
+    store_record_t head;
+    if (!id[0]) {
+        int error = context_checkpoint_latest(&checkpoints, request->scope.project,
+                                              request->scope.topic, request_guard, request, &head);
+        if (error) {
+            return error;
+        }
+        id = head.id;
+    }
+    int result = store_read_visible(&checkpoints, id, 0, select_scope, client_sink, request);
+    if (!result && !media_guard(NULL)) {
+        printf("\nCHECKPOINT_READ %s\n", id);
+    }
+    return result;
+}
+
+static bool is_client_request(storage_command_t command)
+{
+    return command == STORAGE_CLIENT_READ || command == STORAGE_CLIENT_META ||
+           command == STORAGE_CLIENT_FIND || command == STORAGE_CLIENT_CONTEXT ||
+           command == STORAGE_CLIENT_CHECKPOINT || command == STORAGE_CLIENT_RESTORE ||
+           command == STORAGE_CLIENT_ADD;
 }
 
 static void run_request(request_t *request)
@@ -422,8 +504,7 @@ static void run_request(request_t *request)
         update_client(request);
         return;
     }
-    if ((request->command == STORAGE_CLIENT_READ || request->command == STORAGE_CLIENT_META ||
-         request->command == STORAGE_CLIENT_FIND) && !authorized_client(request)) {
+    if (is_client_request(request->command) && !authorized_client(request)) {
         return;
     }
     if (request->generation != atomic_load(&generation) || media_guard(NULL) ||
@@ -498,7 +579,8 @@ static void run_request(request_t *request)
         result = save_report(&report);
         break;
     }
-    case STORAGE_INBOX_ADD: {
+    case STORAGE_INBOX_ADD:
+    case STORAGE_CLIENT_ADD: {
         const contribution_t report = {
             .project_id = upload.scope.project, .topic = upload.scope.topic,
             .contributor = upload.contributor, .source_id = upload.source,
@@ -589,6 +671,13 @@ static void run_request(request_t *request)
             puts("CLIENT_FIND_END");
         }
         break;
+    case STORAGE_CLIENT_CONTEXT:
+    case STORAGE_CLIENT_CHECKPOINT:
+        result = compile_client_context(request);
+        break;
+    case STORAGE_CLIENT_RESTORE:
+        result = restore_client_context(request);
+        break;
     case STORAGE_EJECT:
         transition(DRAINING);
         if (unmount_volume()) {
@@ -643,7 +732,8 @@ static void storage_worker(void *arg)
         request_t request;
         if (xQueueReceive(requests, &request, pdMS_TO_TICKS(20)) == pdTRUE) {
             run_request(&request);
-            if (request.command == STORAGE_INBOX_ADD || request.command == STORAGE_WIKI_ADD) {
+            if (request.command == STORAGE_INBOX_ADD || request.command == STORAGE_WIKI_ADD ||
+                request.command == STORAGE_CLIENT_ADD) {
                 atomic_store(&upload_busy, false);
             }
         }
@@ -750,6 +840,10 @@ void usb_storage_cancel_upload(void)
 esp_err_t usb_storage_finish_upload(storage_command_t command)
 {
     request_t request = {.command = command, .generation = upload_generation};
+    if (command == STORAGE_CLIENT_ADD) {
+        request.client = upload.client;
+        request.scope = upload.scope;
+    }
     esp_err_t error = enqueue(&request);
     if (error != ESP_OK) {
         usb_storage_cancel_upload();
@@ -768,7 +862,9 @@ esp_err_t usb_storage_submit_client(storage_command_t command, const guard_clien
         request.scope = *scope;
     }
     if (value) {
-        if (!(command == STORAGE_CLIENT_FIND ? store_valid_keyword(value) : store_valid_id(value))) {
+        bool keyword = command == STORAGE_CLIENT_FIND || command == STORAGE_CLIENT_CONTEXT ||
+                       command == STORAGE_CLIENT_CHECKPOINT;
+        if (!(keyword ? store_valid_keyword(value) : store_valid_id(value))) {
             return ESP_ERR_INVALID_ARG;
         }
         strcpy(request.id, value);

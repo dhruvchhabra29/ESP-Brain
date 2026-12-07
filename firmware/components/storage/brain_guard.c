@@ -14,6 +14,9 @@ uint8_t guard_role(const char *role)
     if (strcmp(role, "contribute") == 0) {
         return GUARD_CONTRIBUTE;
     }
+    if (strcmp(role, "read-contribute") == 0) {
+        return GUARD_READ | GUARD_CONTRIBUTE;
+    }
     if (strcmp(role, "maintain") == 0) {
         return GUARD_READ | GUARD_MAINTAIN;
     }

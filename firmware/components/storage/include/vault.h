@@ -43,3 +43,7 @@ int vault_wiki_save(record_store_t *wiki, record_store_t *inbox, const vault_rev
 int vault_wiki_head(record_store_t *wiki, const vault_page_t *page, const char *after,
                     store_guard_t guard, void *context,
                     char head[STORE_ID_LENGTH + 1], int *more);
+
+// Returns 1 for a current revision, 0 for a historical or unrecognized revision, or -errno.
+int vault_wiki_current(record_store_t *wiki, const char *project, const char *topic,
+                       const char *revision, const unsigned char *metadata, size_t size);

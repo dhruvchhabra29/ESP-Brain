@@ -10,7 +10,7 @@ fi
 "${CC:-cc}" -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Werror \
     -I firmware/components/storage/include \
     firmware/components/storage/record_store.c firmware/components/storage/contribution.c firmware/components/storage/vault.c \
-    firmware/components/storage/brain_guard.c \
+    firmware/components/storage/brain_guard.c firmware/components/storage/brain_context.c \
     tests/host/test_record_store.c \
     "$@" -o "$scratch/record_store"
 "$scratch/record_store" "$scratch"

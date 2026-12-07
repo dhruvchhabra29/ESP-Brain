@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include "brain_context.h"
 #include "brain_guard.h"
 
 typedef enum {
@@ -27,6 +28,10 @@ typedef enum {
     STORAGE_CLIENT_READ,
     STORAGE_CLIENT_META,
     STORAGE_CLIENT_FIND,
+    STORAGE_CLIENT_CONTEXT,
+    STORAGE_CLIENT_CHECKPOINT,
+    STORAGE_CLIENT_RESTORE,
+    STORAGE_CLIENT_ADD,
 } storage_command_t;
 
 esp_err_t usb_storage_start(void);
@@ -38,10 +43,16 @@ typedef struct {
     char topic[CONTRIBUTION_ID_LIMIT + 1];
     char page[CONTRIBUTION_ID_LIMIT + 1];
     int wiki;
+    unsigned budget;
+    int json;
+    int history;
+    char from_date[11];
+    char to_date[11];
 } storage_scope_t;
 
 typedef struct {
     storage_scope_t scope;
+    guard_client_t client;
     char contributor[CONTRIBUTION_ID_LIMIT + 1];
     char source[CONTRIBUTION_ID_LIMIT + 1];
     char title[CONTRIBUTION_TITLE_LIMIT + 1];

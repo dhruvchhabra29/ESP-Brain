@@ -55,11 +55,21 @@ static esp_err_t upload_report(char *line)
     char *cursor;
     const char *command = strtok_r(line, " ", &cursor);
     bool wiki = strcmp(command, "wiki-add") == 0;
+    bool client = strcmp(command, "client-add") == 0;
     storage_upload_t *frame = usb_storage_begin_upload();
     if (!frame) {
         return ESP_ERR_TIMEOUT;
     }
 
+    if (client) {
+        const char *name = strtok_r(NULL, " ", &cursor);
+        const char *token = strtok_r(NULL, " ", &cursor);
+        if (!copy_slug(frame->client.client, name, NULL) || guard_digest(token, frame->client.digest)) {
+            usb_storage_cancel_upload();
+            puts("ERR 401 invalid client credential");
+            return ESP_OK;
+        }
+    }
     const char *project = strtok_r(NULL, " ", &cursor);
     const char *topic = strtok_r(NULL, " ", &cursor);
     bool valid = copy_slug(frame->scope.project, project, NULL) &&
@@ -73,7 +83,7 @@ static esp_err_t upload_report(char *line)
                 (strcmp(parent, "-") == 0 || store_valid_id(parent)) &&
                 store_valid_id(source) && copy_field(frame->source, sizeof(frame->source), source, NULL);
     } else {
-        const char *contributor = strtok_r(NULL, " ", &cursor);
+        const char *contributor = client ? frame->client.client : strtok_r(NULL, " ", &cursor);
         const char *source = strtok_r(NULL, " ", &cursor);
         const char *created = strtok_r(NULL, " ", &cursor);
         const char *evidence = strtok_r(NULL, " ", &cursor);
@@ -111,7 +121,9 @@ static esp_err_t upload_report(char *line)
         puts("ERR 408 incomplete body; reset serial session");
         return ESP_OK;
     }
-    return usb_storage_finish_upload(wiki ? STORAGE_WIKI_ADD : STORAGE_INBOX_ADD);
+    storage_command_t operation = wiki ? STORAGE_WIKI_ADD :
+        client ? STORAGE_CLIENT_ADD : STORAGE_INBOX_ADD;
+    return usb_storage_finish_upload(operation);
 }
 
 static esp_err_t submit_scoped(char *line)
@@ -151,6 +163,58 @@ static esp_err_t submit_scoped(char *line)
         return ESP_ERR_INVALID_ARG;
     }
     return usb_storage_submit_scoped(STORAGE_WIKI_HEAD, after, 0, &scope);
+}
+
+static esp_err_t submit_context(char *line)
+{
+    char *cursor;
+    const char *command = strtok_r(line, " ", &cursor);
+    bool compile = strcmp(command, "client-context") == 0;
+    bool restore = strcmp(command, "client-restore") == 0;
+    const char *name = strtok_r(NULL, " ", &cursor);
+    const char *token = strtok_r(NULL, " ", &cursor);
+    const char *project = strtok_r(NULL, " ", &cursor);
+    const char *topic = strtok_r(NULL, " ", &cursor);
+    storage_scope_t scope = {0};
+    guard_client_t client = {0};
+    if (!copy_slug(client.client, name, NULL) || !copy_slug(scope.project, project, NULL) ||
+        !copy_slug(scope.topic, topic, compile ? "*" : NULL)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (guard_digest(token, client.digest)) {
+        puts("ERR 401 invalid client credential");
+        return ESP_OK;
+    }
+    if (restore) {
+        const char *record = strtok_r(NULL, " ", &cursor);
+        if (!record || strtok_r(NULL, " ", &cursor)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        return usb_storage_submit_client(STORAGE_CLIENT_RESTORE, &client, &scope,
+                                         strcmp(record, "latest") == 0 ? NULL : record);
+    }
+    const char *keyword = strtok_r(NULL, " ", &cursor);
+    const char *format = strtok_r(NULL, " ", &cursor);
+    const char *limit = strtok_r(NULL, " ", &cursor);
+    const char *mode = strtok_r(NULL, " ", &cursor);
+    const char *from = strtok_r(NULL, " ", &cursor);
+    const char *to = strtok_r(NULL, " ", &cursor);
+    unsigned long budget;
+    if (!keyword || !format || (strcmp(format, "json") != 0 && strcmp(format, "md") != 0) ||
+        !mode || (strcmp(mode, "current") != 0 && strcmp(mode, "history") != 0) ||
+        !number(limit, CONTEXT_MAX_BUDGET, &budget) || budget < CONTEXT_MIN_BUDGET ||
+        (from && (!copy_field(scope.from_date, sizeof(scope.from_date), from, "-") ||
+                  !copy_field(scope.to_date, sizeof(scope.to_date), to, "-"))) ||
+        !contribution_valid_date(scope.from_date[0] ? scope.from_date : NULL) ||
+        !contribution_valid_date(scope.to_date[0] ? scope.to_date : NULL) ||
+        strtok_r(NULL, " ", &cursor)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    scope.budget = (unsigned)budget;
+    scope.json = strcmp(format, "json") == 0;
+    scope.history = strcmp(mode, "history") == 0;
+    return usb_storage_submit_client(compile ? STORAGE_CLIENT_CONTEXT : STORAGE_CLIENT_CHECKPOINT,
+                                     &client, &scope, strcmp(keyword, "*") == 0 ? NULL : keyword);
 }
 
 static esp_err_t submit_client(char *line)
@@ -222,7 +286,11 @@ static void submit_line(char *line)
         result = submit_client(line);
     } else if (strcmp(line, "mount") == 0) {
         result = usb_storage_submit(STORAGE_MOUNT, NULL, 0);
-    } else if (strncmp(line, "inbox-add ", 10) == 0 || strncmp(line, "wiki-add ", 9) == 0) {
+    } else if (strncmp(line, "client-context ", 15) == 0 ||
+               strncmp(line, "client-checkpoint ", 18) == 0 || strncmp(line, "client-restore ", 15) == 0) {
+        result = submit_context(line);
+    } else if (strncmp(line, "inbox-add ", 10) == 0 || strncmp(line, "wiki-add ", 9) == 0 ||
+               strncmp(line, "client-add ", 11) == 0) {
         result = upload_report(line);
     } else if (strncmp(line, "vault-find ", 11) == 0 || strncmp(line, "wiki-head ", 10) == 0) {
         result = submit_scoped(line);
@@ -270,7 +338,8 @@ static void submit_line(char *line)
         puts("Commands: status, mount, eject, save-demo [id], read <id>, export [offset], "
              "inbox-demo, inbox-add, inbox-read, inbox-meta, inbox-find, inbox-duplicate, "
              "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta, "
-             "client-grant, client-revoke, client-find, client-read, client-meta");
+             "client-grant, client-revoke, client-find, client-read, client-meta, "
+             "client-add, client-context, client-checkpoint, client-restore");
         return;
     }
 
@@ -300,7 +369,8 @@ void app_main(void)
         }
         if (byte == '\r' && !overflow &&
             ((used >= 10 && memcmp(line, "inbox-add ", 10) == 0) ||
-             (used >= 9 && memcmp(line, "wiki-add ", 9) == 0))) {
+             (used >= 9 && memcmp(line, "wiki-add ", 9) == 0) ||
+             (used >= 11 && memcmp(line, "client-add ", 11) == 0))) {
             // Consume the LF before switching from the command header to its raw body.
             continue;
         }

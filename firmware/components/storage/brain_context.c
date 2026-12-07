@@ -1,0 +1,338 @@
+#include "brain_context.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "contribution.h"
+#include "vault.h"
+
+#define CONTEXT_SOURCES 6
+#define EXCERPT_LIMIT 160
+
+typedef struct {
+    char id[STORE_ID_LENGTH + 1];
+    char hash[STORE_HASH_LENGTH + 1];
+    char date[11];
+    char excerpt[EXCERPT_LIMIT + 1];
+    unsigned score;
+    int wiki;
+} candidate_t;
+
+typedef struct {
+    const context_query_t *query;
+    record_store_t *collection;
+    store_guard_t guard;
+    void *context;
+    candidate_t candidates[CONTEXT_SOURCES];
+    unsigned count;
+    int wiki;
+} scan_t;
+
+static int eligible(const store_record_t *record, const unsigned char *metadata,
+                    size_t size, void *context)
+{
+    scan_t *scan = context;
+    const context_query_t *query = scan->query;
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    if (vault_record_scope(metadata, size, project, topic) || strcmp(project, query->project) != 0 ||
+        (query->topic && strcmp(topic, query->topic) != 0)) {
+        return 0;
+    }
+    if (query->from_date || query->to_date) {
+        char date[11];
+        contribution_evidence_date(metadata, size, date);
+        if (!date[0] || (query->from_date && strcmp(date, query->from_date) < 0) ||
+            (query->to_date && strcmp(date, query->to_date) > 0)) {
+            return 0;
+        }
+    }
+    return scan->wiki && !query->history
+        ? vault_wiki_current(scan->collection, project, topic, record->id, metadata, size) : 1;
+}
+
+static int scan_guard(void *context)
+{
+    const scan_t *scan = context;
+    return scan->guard ? scan->guard(scan->context) : 0;
+}
+
+static unsigned char lower_ascii(unsigned char value)
+{
+    return value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value;
+}
+
+static void extract(const unsigned char *body, size_t size, const char *keyword, candidate_t *item)
+{
+    size_t start = 0;
+    unsigned hits = 0;
+    if (keyword) {
+        size_t length = strlen(keyword);
+        for (size_t pos = 0; pos + length <= size && hits < 255; ++pos) {
+            size_t i = 0;
+            while (i < length && lower_ascii(body[pos + i]) == lower_ascii((unsigned char)keyword[i])) {
+                ++i;
+            }
+            if (i == length) {
+                if (hits++ == 0 && pos > 32) {
+                    start = pos - 32;
+                }
+                pos += length - 1;
+            }
+        }
+    }
+    item->score = hits * 2 + (unsigned)item->wiki;
+    size_t length = size - start;
+    if (length > EXCERPT_LIMIT) {
+        length = EXCERPT_LIMIT;
+    }
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char byte = body[start + i];
+        item->excerpt[i] = byte >= 32 && byte <= 126 ? (char)byte : byte < 32 ? ' ' : '?';
+    }
+    item->excerpt[length] = 0;
+}
+
+static int ranked_before(const candidate_t *left, const candidate_t *right)
+{
+    if (left->score != right->score) {
+        return left->score > right->score;
+    }
+    int chronological = strcmp(left->date, right->date);
+    return chronological ? chronological > 0 : strcmp(left->id, right->id) < 0;
+}
+
+static int collect_candidate(const store_record_t *record, void *context)
+{
+    scan_t *scan = context;
+    candidate_t entry = {.wiki = scan->wiki};
+    strcpy(entry.id, record->id);
+    strcpy(entry.hash, record->sha256);
+    contribution_evidence_date(scan->collection->provenance, record->provenance_size, entry.date);
+    extract(scan->collection->scratch, record->size, scan->query->keyword, &entry);
+
+    unsigned count = scan->count;
+    for (unsigned i = 0; i < count; ++i) {
+        if (strcmp(entry.hash, scan->candidates[i].hash) == 0) {
+            if (!ranked_before(&entry, &scan->candidates[i])) {
+                return 0;
+            }
+            memmove(&scan->candidates[i], &scan->candidates[i + 1],
+                    (count - i - 1) * sizeof(entry));
+            --count;
+            break;
+        }
+    }
+    unsigned position = 0;
+    while (position < count && !ranked_before(&entry, &scan->candidates[position])) {
+        ++position;
+    }
+    if (position < CONTEXT_SOURCES) {
+        if (count == CONTEXT_SOURCES) {
+            --count;
+        }
+        memmove(&scan->candidates[position + 1], &scan->candidates[position],
+                (count - position) * sizeof(entry));
+        scan->candidates[position] = entry;
+        scan->count = count + 1;
+    }
+    return 0;
+}
+
+static void escape_json(const char *text, char *output)
+{
+    while (*text) {
+        if (*text == '\\' || *text == '"') {
+            *output++ = '\\';
+        }
+        *output++ = *text++;
+    }
+    *output = 0;
+}
+
+static int render(const scan_t *scan, char *output, size_t *size)
+{
+    const context_query_t *query = scan->query;
+    const char *mode = query->history ? "history" : "current";
+    size_t limit = query->budget;
+    int written;
+    if (query->json) {
+        written = snprintf(output, limit + 1,
+                          "{\"schema_version\":1,\"project\":\"%s\",\"mode\":\"%s\","
+                          "\"coverage\":\"bounded\",\"sources\":[", query->project, mode);
+    } else {
+        written = snprintf(output, limit + 1, "# Context for %s\n\nMode: %s. Bounded source scan.\n",
+                           query->project, mode);
+    }
+    const char *footer_true = query->json ? "],\"budget_truncated\":true}\n" : "\nBudget truncated.\n";
+    const char *footer_false = query->json ? "],\"budget_truncated\":false}\n" : "\nEnd of context.\n";
+    size_t reserve = strlen(footer_false);
+    if (written < 0 || (size_t)written + reserve > limit) {
+        return ENOSPC;
+    }
+    size_t used = (size_t)written;
+    unsigned included = 0;
+    for (; included < scan->count; ++included) {
+        const candidate_t *entry = &scan->candidates[included];
+        char line[600];
+        const char *kind = entry->wiki ? "wiki" : "inbox";
+        if (query->json) {
+            char escaped[2 * EXCERPT_LIMIT + 1], date[13] = "null";
+            escape_json(entry->excerpt, escaped);
+            if (entry->date[0]) {
+                snprintf(date, sizeof(date), "\"%s\"", entry->date);
+            }
+            written = snprintf(line, sizeof(line),
+                "%s{\"kind\":\"%s\",\"id\":\"%s\",\"sha256\":\"%s\",\"evidence_date\":%s,\"excerpt\":\"%s\"}",
+                included ? "," : "", kind, entry->id, entry->hash, date, escaped);
+        } else {
+            written = snprintf(line, sizeof(line), "\nSource %s `%s`, SHA-256 `%s`, evidence %s\n\n    %s\n",
+                               kind, entry->id, entry->hash,
+                               entry->date[0] ? entry->date : "unknown", entry->excerpt);
+        }
+        if (written < 0 || (size_t)written >= sizeof(line)) {
+            return EOVERFLOW;
+        }
+        if (used + (size_t)written + reserve > limit) {
+            break;
+        }
+        memcpy(output + used, line, (size_t)written);
+        used += (size_t)written;
+    }
+    const char *footer = included == scan->count ? footer_false : footer_true;
+    size_t footer_size = strlen(footer);
+    memcpy(output + used, footer, footer_size + 1);
+    *size = used + footer_size;
+    return 0;
+}
+
+int context_compile(record_store_t *inbox, record_store_t *wiki, const context_query_t *query,
+                    store_guard_t guard, void *context, char *output, size_t capacity,
+                    size_t *size)
+{
+    if (!query || !contribution_valid_identifier(query->project) ||
+        (query->topic && !contribution_valid_identifier(query->topic)) ||
+        (query->keyword && !store_valid_keyword(query->keyword)) ||
+        !contribution_valid_date(query->from_date) || !contribution_valid_date(query->to_date) ||
+        (query->from_date && query->to_date && strcmp(query->from_date, query->to_date) > 0) ||
+        query->budget < CONTEXT_MIN_BUDGET || query->budget > CONTEXT_MAX_BUDGET ||
+        !output || capacity <= query->budget || !size) {
+        return EINVAL;
+    }
+    scan_t scan = {.query = query, .collection = inbox, .guard = guard, .context = context};
+    int error = store_find_visible(inbox, query->keyword, eligible, collect_candidate, scan_guard, &scan);
+    if (error) {
+        return error;
+    }
+    scan.collection = wiki;
+    scan.wiki = 1;
+    error = store_find_visible(wiki, query->keyword, eligible, collect_candidate, scan_guard, &scan);
+    return error ? error : render(&scan, output, size);
+}
+
+static int checkpoint_id(const char *project, const char *topic, const char *parent, char *id)
+{
+    char key[2 * CONTRIBUTION_ID_LIMIT + STORE_ID_LENGTH + 16];
+    int length = snprintf(key, sizeof(key), "checkpoint:%s:%s:%s", project, topic, parent);
+    char hash[STORE_HASH_LENGTH + 1];
+    int error = store_sha256(key, (size_t)length, hash);
+    if (!error) {
+        memcpy(id, hash, STORE_ID_LENGTH);
+        id[STORE_ID_LENGTH] = 0;
+    }
+    return error;
+}
+
+static int checkpoint_head(record_store_t *checkpoints, const char *project, const char *topic,
+                           store_guard_t guard, void *context, store_record_t *head,
+                           unsigned *count)
+{
+    if (!contribution_valid_identifier(project) || !contribution_valid_identifier(topic)) {
+        return EINVAL;
+    }
+    head->id[0] = 0;
+    *count = 0;
+    while (*count < CONTEXT_CHECKPOINT_LIMIT) {
+        int error = guard ? guard(context) : 0;
+        char child[STORE_ID_LENGTH + 1];
+        if (!error) {
+            error = checkpoint_id(project, topic, head->id, child);
+        }
+        store_record_t item;
+        if (!error) {
+            error = store_inspect_header(checkpoints, child, &item);
+            if (error == ENOENT) {
+                return head->id[0] ? 0 : ENOENT;
+            }
+        }
+        if (error) {
+            return error;
+        }
+        char stored_project[CONTRIBUTION_ID_LIMIT + 1], stored_topic[CONTRIBUTION_ID_LIMIT + 1];
+        if (vault_record_scope(checkpoints->provenance, item.provenance_size, stored_project, stored_topic) ||
+            strcmp(stored_project, project) != 0 || strcmp(stored_topic, topic) != 0) {
+            return EILSEQ;
+        }
+        *head = item;
+        ++*count;
+    }
+    return 0;
+}
+
+int context_checkpoint_latest(record_store_t *checkpoints, const char *project, const char *topic,
+                              store_guard_t guard, void *context, store_record_t *head)
+{
+    unsigned count;
+    return checkpoint_head(checkpoints, project, topic, guard, context, head, &count);
+}
+
+int context_checkpoint_save(record_store_t *checkpoints, const context_query_t *query,
+                            const char *data, size_t size, store_space_t space,
+                            store_guard_t guard, void *context, store_record_t *record,
+                            int *replayed)
+{
+    if (!query || !data || !size || size > CONTEXT_MAX_BUDGET) {
+        return EINVAL;
+    }
+    store_record_t head;
+    unsigned count;
+    int error = checkpoint_head(checkpoints, query->project, query->topic, guard, context, &head, &count);
+    if (error && error != ENOENT) {
+        return error;
+    }
+    if (!error) {
+        char digest[STORE_HASH_LENGTH + 1];
+        error = store_sha256(data, size, digest);
+        if (error) {
+            return error;
+        }
+        if (strcmp(digest, head.sha256) == 0) {
+            error = store_inspect(checkpoints, head.id, record);
+            if (!error) {
+                *replayed = 1;
+            }
+            return error;
+        }
+    }
+
+    if (count == CONTEXT_CHECKPOINT_LIMIT) {
+        return ENOSPC;
+    }
+    char id[STORE_ID_LENGTH + 1];
+    error = checkpoint_id(query->project, query->topic, head.id, id);
+    if (error) {
+        return error;
+    }
+    char provenance[STORE_PROVENANCE_LIMIT];
+    int length = snprintf(provenance, sizeof(provenance),
+        "{\"schema_version\":1,\"record_type\":\"context_checkpoint\",\"project_id\":\"%s\","
+        "\"topic\":\"%s\",\"parent_id\":\"%s\",\"format\":\"%s\",\"created_at\":null}\n",
+        query->project, query->topic, head.id, query->json ? "json" : "markdown");
+    if (length < 0 || (size_t)length >= sizeof(provenance)) {
+        return EOVERFLOW;
+    }
+    const store_payload_t payload = {
+        .note = data, .size = size, .provenance = provenance, .provenance_size = (size_t)length,
+    };
+    return store_save_bundle(checkpoints, id, &payload, space, guard, context, record, replayed);
+}

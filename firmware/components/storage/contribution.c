@@ -213,5 +213,33 @@ int vault_record_scope(const unsigned char *metadata, size_t size,
     if (!after) {
         after = read_slug(metadata, end, wiki, project);
     }
+    if (!after) {
+        static const char checkpoint[] =
+            "{\"schema_version\":1,\"record_type\":\"context_checkpoint\",\"project_id\":\"";
+        after = read_slug(metadata, end, checkpoint, project);
+    }
     return after && read_slug(after, end, ",\"topic\":\"", topic) ? 0 : EILSEQ;
+}
+
+
+int contribution_valid_date(const char *date)
+{
+    return valid_date(date, false);
+}
+
+void contribution_evidence_date(const unsigned char *metadata, size_t size, char date[11])
+{
+    static const char key[] = ",\"evidence_date\":\"";
+    const size_t prefix = sizeof(key) - 1;
+    date[0] = 0;
+    for (size_t i = 0; i + prefix + 11 <= size; ++i) {
+        if (memcmp(metadata + i, key, prefix) == 0 && metadata[i + prefix + 10] == '"') {
+            memcpy(date, metadata + i + prefix, 10);
+            date[10] = 0;
+            if (!valid_date(date, false)) {
+                date[0] = 0;
+            }
+            return;
+        }
+    }
 }

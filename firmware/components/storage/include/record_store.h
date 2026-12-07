@@ -37,12 +37,14 @@ typedef struct {
 typedef int (*store_sink_t)(const void *data, size_t size, void *context);
 typedef int (*store_space_t)(uint64_t *available, void *context);
 typedef int (*store_guard_t)(void *context);
-typedef int (*store_select_t)(const unsigned char *metadata, size_t size, void *context);
+typedef int (*store_select_t)(const store_record_t *record, const unsigned char *metadata,
+                              size_t size, void *context);
 typedef int (*store_match_t)(const store_record_t *record, void *context);
 
 // Single owner. Functions return 0 on success or an errno value.
 // An optional guard returns an errno to cancel at the next checked I/O boundary.
 int store_open(record_store_t *store, const char *trusted_mount);
+int store_open_checkpoints(record_store_t *store, const char *trusted_mount);
 int store_open_wiki(record_store_t *store, const char *trusted_mount);
 int store_open_inbox(record_store_t *store, const char *trusted_mount);
 int store_recover(record_store_t *store, store_guard_t guard, void *context,
@@ -53,6 +55,7 @@ int store_save(record_store_t *store, const char *id, const void *data, size_t s
 int store_save_bundle(record_store_t *store, const char *id, const store_payload_t *payload,
                       store_space_t space, store_guard_t guard, void *context,
                       store_record_t *record, int *replayed);
+int store_inspect_header(record_store_t *store, const char *id, store_record_t *record);
 int store_inspect(record_store_t *store, const char *id, store_record_t *record);
 int store_read_provenance(record_store_t *store, const char *id, store_record_t *record,
                           store_sink_t sink, void *context);

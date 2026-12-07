@@ -11,9 +11,9 @@ enforce access, and retrieve context while the original computer is off.
 > **Current status:** The USB storage bench is built and verified on hardware.
 > The UART bench supports checksummed FAT32 records, structured report intake,
 > a source-linked wiki, project/topic search, duplicate detection, and software
-> mount/eject. M3 adds a bench client access path with persistent project
-> grants and revocation. Use synthetic data on a spare, backed-up drive.
-> Context compilation, networking, and AI integration remain planned.
+> mount/eject. M3 adds scoped client access, budgeted context compilation,
+> and persistent checkpoint restore. Use synthetic data on a spare,
+> backed-up drive. Networking and AI integration remain planned.
 
 ## Architecture
 
@@ -88,7 +88,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M0 Architecture migration | Revised architecture and verification baseline documented |
 | M1 Reliable persistent storage | FAT32 synthetic save, replay, reboot readback, independent checksum, safe eject, reconnect and export verified. Physical low space, sudden removal, and RGB color verification remain open. |
 | M2 Knowledge vault and offline engine | Structured inbox, filtered offline search, rebuildable source index, and immutable wiki history |
-| M3 Context compiler and memory firewall | Client credential, project scope, and revocation bench implemented. Context compilation and checkpoints are next. |
+| M3 Context compiler and memory firewall | Project-scoped access, budgeted context, and offline checkpoint restore |
 | M4 NVIDIA NIM integration | Planned |
 | M5 Autonomous BrainKeeper | Planned |
 | M6 Knowledge health and intelligence cache | Planned |
@@ -306,9 +306,11 @@ lookup response as an absent record.
 | `client-read CLIENT TOKEN KIND PROJECT ID` | Read permitted source or wiki bytes. |
 | `client-meta CLIENT TOKEN KIND PROJECT ID` | Read permitted record provenance. |
 | `client-find CLIENT TOKEN KIND PROJECT TOPIC TERM` | Return up to eight permitted matches from a bounded scan. Use `*` for any topic or to list without a keyword. |
+| `client-add CLIENT TOKEN PROJECT TOPIC SOURCE_KEY CREATED EVIDENCE N TITLE` | Use the report body framing above. The authenticated client ID becomes the contributor. |
 
-Use `inbox` or `wiki` as KIND. Roles are `read`, `contribute`, `maintain`,
-and `admin`. The protected routes in this checkpoint require read permission.
+Use `inbox` or `wiki` as KIND. Roles are `read`, `contribute`,
+`read-contribute`, `maintain`, and `admin`. Protected reads require read
+permission. Protected report intake requires contribute permission.
 A token is 32 cryptographically random bytes encoded as 64 lowercase hex
 characters. The grant takes the SHA-256 of that ASCII token. The ESP32 saves
 only the digest and scope in internal NVS. Keep the token on the client and
@@ -321,8 +323,38 @@ and a success footer. Protected search ends with `CLIENT_FIND_END` and omits
 a global directory cursor. This first protected search covers one scan window
 of at most 32 entries. Use the [hardware client test](tests/hardware/client_scope.py)
 with the actual UART port to verify access and revocation across reboot.
-The physical bench remains synthetic-only. Protected contribution, scoped
-export, context compilation, and checkpoint restoration remain M3 work.
+The physical bench remains synthetic-only.
+
+### Offline context and checkpoints
+
+| Command | Behavior |
+|---|---|
+| `client-context CLIENT TOKEN PROJECT TOPIC TERM FORMAT BUDGET MODE [FROM TO]` | Export a contextual handoff in `json` or `md`, using `current` or `history` mode. |
+| `client-checkpoint CLIENT TOKEN PROJECT TOPIC TERM FORMAT BUDGET MODE [FROM TO]` | Persist the exported package and return its checkpoint ID and SHA-256. Requires read and contribute permission plus an exact topic. |
+| `client-restore CLIENT TOKEN PROJECT TOPIC ID_OR_LATEST` | Restore the exact package by ID or `latest` for the project and topic. Requires read permission. |
+
+Use `*` for any search term, or for any topic when compiling standalone
+context. Optional `FROM TO` dates are inclusive `YYYY-MM-DD` bounds. Use `-`
+for an open end. With a date filter, evidence of unknown date is excluded.
+Current mode omits wiki revisions with a committed successor. History mode
+includes older revisions.
+
+The compiler compares ASCII keyword matches, ranks by occurrence count and
+evidence date, and deduplicates by exact source hash. It scans bounded
+inbox and wiki windows, includes up to six sources with IDs and hashes,
+and emits an explicit marker when the budget omits sources. Output is
+normalized ASCII for a common byte and character budget of 256–4096.
+Excerpts replace non-ASCII bytes with `?`. Original record bytes stay intact.
+The budget counts the package itself and excludes UART framing.
+
+Checkpoints are immutable packages under `esp-brain/v2/checkpoints/`, with
+an integrity manifest and project/topic provenance. An identical consecutive
+package replays its checkpoint. Each project/topic retains up to 64 revisions.
+A full checkpoint history blocks new saves while existing revisions and
+`latest` stay readable. The device does not invent a creation timestamp.
+Run the [hardware checkpoint test](tests/hardware/context_checkpoint.py)
+with the actual UART port on the spare drive. It verifies scoped context,
+budgets, restart restoration and revocation without network or AI access.
 
 ## Contributing
 

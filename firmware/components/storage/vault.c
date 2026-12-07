@@ -223,3 +223,36 @@ int vault_wiki_head(record_store_t *wiki, const vault_page_t *page, const char *
     }
     return 0;
 }
+
+int vault_wiki_current(record_store_t *wiki, const char *project, const char *topic,
+                       const char *revision, const unsigned char *metadata, size_t size)
+{
+    char page_id[CONTRIBUTION_ID_LIMIT + 1];
+    char prefix[256];
+    int written = snprintf(prefix, sizeof(prefix), "{\"schema_version\":1,\"record_type\":\"wiki_revision\","
+        "\"project_id\":\"%s\",\"topic\":\"%s\",\"page_id\":\"", project, topic);
+    if (written < 0 || (size_t)written >= size || (size_t)written >= sizeof(prefix) ||
+        memcmp(metadata, prefix, (size_t)written) != 0) {
+        return 0;
+    }
+    const unsigned char *start = metadata + written;
+    const unsigned char *end = memchr(start, '"', size - (size_t)written);
+    if (!end || end - start > CONTRIBUTION_ID_LIMIT) {
+        return 0;
+    }
+    size_t length = (size_t)(end - start);
+    memcpy(page_id, start, length);
+    page_id[length] = 0;
+    if (!contribution_valid_identifier(page_id)) {
+        return 0;
+    }
+    const vault_page_t page = {project, topic, page_id};
+    char child[STORE_ID_LENGTH + 1];
+    int error = revision_id(&page, revision, child);
+    if (error) {
+        return -error;
+    }
+    store_record_t next;
+    error = store_inspect_header(wiki, child, &next);
+    return error == ENOENT ? 1 : error == 0 || error == EILSEQ ? 0 : -error;
+}

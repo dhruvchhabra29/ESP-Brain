@@ -102,6 +102,11 @@ int store_open_wiki(record_store_t *store, const char *trusted_mount)
     return open_collection(store, trusted_mount, "v2/wiki/revisions", 1);
 }
 
+int store_open_checkpoints(record_store_t *store, const char *trusted_mount)
+{
+    return open_collection(store, trusted_mount, "v2/checkpoints", 1);
+}
+
 static int read_file(const char *path, void *data, size_t capacity, size_t *size)
 {
     FILE *file = fopen(path, "rb");
@@ -481,6 +486,11 @@ int store_recover(record_store_t *store, store_guard_t guard, void *context,
     return error;
 }
 
+int store_inspect_header(record_store_t *store, const char *id, store_record_t *record)
+{
+    return store_valid_id(id) ? verify_header(store, id, 0, record) : EINVAL;
+}
+
 int store_inspect(record_store_t *store, const char *id, store_record_t *record)
 {
     return store_valid_id(id) ? verify(store, id, 0, record) : EINVAL;
@@ -514,7 +524,7 @@ int store_read_visible(record_store_t *store, const char *id, int metadata_only,
     }
     store_record_t record;
     int error = verify_header(store, id, 0, &record);
-    if (error == EILSEQ || (!error && select(store->provenance, record.provenance_size, context) <= 0)) {
+    if (error == EILSEQ || (!error && select(&record, store->provenance, record.provenance_size, context) <= 0)) {
         return ENOENT;
     }
     if (error) {
@@ -666,7 +676,7 @@ static int find_page(record_store_t *store, const char *keyword, unsigned offset
             break;
         }
         if (select) {
-            int selected = select(store->provenance, record.provenance_size, context);
+            int selected = select(&record, store->provenance, record.provenance_size, context);
             if (selected < 0 && !protected) {
                 error = -selected;
                 break;
