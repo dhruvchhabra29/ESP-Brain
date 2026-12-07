@@ -38,7 +38,7 @@ def main():
         send(port, "link-status")
         expect(port, b"LINK inactive")
         start(port, "esp-brain-test-" + secrets.token_hex(4), secrets.token_hex(16),
-              certificate.read_text(), key.read_text())
+              certificate.read_text(), key.read_text(), peer_audit=True)
         try:
             send(port, "link-status")
             expect(port, b"LINK active https://192.168.4.1/")
@@ -56,6 +56,8 @@ def main():
             finally:
                 frame[:] = bytes(len(frame))
             expect(port, b"LINK_CHECK authorized=200 scoped=1 denied=403 rejected=401", budget=20)
+            send(port, "link-peers")
+            expect(port, b"LINK_PEERS stations=0 context=0 restore=0 denied=0")
         finally:
             send(port, "link-stop")
             expect(port, b"LINK inactive")

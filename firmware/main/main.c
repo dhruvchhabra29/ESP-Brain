@@ -397,6 +397,9 @@ static void submit_line(char *line)
     } else if (strcmp(line, "link-status") == 0) {
         puts(brain_link_running() ? "LINK active https://192.168.4.1/" : "LINK inactive");
         return;
+    } else if (strcmp(line, "link-peers") == 0) {
+        brain_link_peer_status();
+        return;
     } else if (strcmp(line, "link-stop") == 0) {
         result = brain_link_stop();
         if (result == ESP_OK) {
@@ -505,7 +508,7 @@ static void submit_line(char *line)
              "client-grant, client-revoke, client-find, client-read, client-meta, "
              "client-add, client-context, client-hybrid, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
              "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, "
-             "link-start, link-check, link-stop, link-status, metrics");
+             "link-start, link-check, link-peers, link-stop, link-status, metrics");
         return;
     }
 

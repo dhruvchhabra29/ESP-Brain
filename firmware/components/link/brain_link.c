@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
+#include "lwip/sockets.h"
 #include "nim_bench.h"
 #include "storage_access.h"
 
@@ -25,6 +27,8 @@ static httpd_handle_t server;
 static esp_netif_t *ap;
 static bool wifi_initialized;
 static bool wifi_started;
+static bool peer_audit;
+static atomic_uint peer_context, peer_restore, peer_denied;
 static int64_t next_request;
 static const char *TAG = "brain_link";
 
@@ -222,6 +226,42 @@ static int parse_request(storage_access_t *access, const cJSON *input, const cha
     return EINVAL;
 }
 
+static bool external_peer(httpd_req_t *request)
+{
+    struct sockaddr_storage address = {0};
+    socklen_t length = sizeof(address);
+    if (getpeername(httpd_req_to_sockfd(request), (struct sockaddr *)&address, &length) != 0) {
+        return false;
+    }
+    uint32_t ip;
+    if (address.ss_family == AF_INET) {
+        ip = ((const struct sockaddr_in *)&address)->sin_addr.s_addr;
+    } else if (address.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)&address;
+        if (!IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+            return false;
+        }
+        memcpy(&ip, v6->sin6_addr.s6_addr + 12, sizeof(ip));
+    } else {
+        return false;
+    }
+    // The private AP is 192.168.4.1/24. Exclude its own loopback traffic.
+    ip = ntohl(ip);
+    return (ip & UINT32_C(0xffffff00)) == UINT32_C(0xc0a80400) && (ip & 255u) >= 2 && (ip & 255u) <= 254;
+}
+
+static void count_peer_result(httpd_req_t *request, access_operation_t operation, int error)
+{
+    if (!peer_audit || (operation != ACCESS_CONTEXT && operation != ACCESS_RESTORE) || !external_peer(request)) {
+        return;
+    }
+    if (error == EBADF) {
+        atomic_fetch_add(&peer_denied, 1);
+    } else if (!error) {
+        atomic_fetch_add(operation == ACCESS_CONTEXT ? &peer_context : &peer_restore, 1);
+    }
+}
+
 static esp_err_t api_request(httpd_req_t *request)
 {
     response_headers(request);
@@ -283,6 +323,9 @@ static esp_err_t api_request(httpd_req_t *request)
     if (access.output) {
         wipe(access.output, access.length);
         free(access.output);
+    }
+    if (sent == ESP_OK) {
+        count_peer_result(request, access.operation, error);
     }
     return sent;
 }
@@ -381,6 +424,14 @@ int brain_link_running(void)
     return server != NULL;
 }
 
+void brain_link_peer_status(void)
+{
+    wifi_sta_list_t stations = {0};
+    unsigned count = wifi_started && esp_wifi_ap_get_sta_list(&stations) == ESP_OK ? stations.num : 0;
+    printf("LINK_PEERS stations=%u context=%u restore=%u denied=%u\n", count,
+           atomic_load(&peer_context), atomic_load(&peer_restore), atomic_load(&peer_denied));
+}
+
 esp_err_t brain_link_stop(void)
 {
     if (!server) {
@@ -405,13 +456,18 @@ esp_err_t brain_link_start(char *frame, size_t size)
     wipe(frame, size);
     const char *ssid = string(root, "ssid"), *password = string(root, "password");
     const char *certificate = string(root, "certificate"), *key = string(root, "key");
+    const cJSON *audit = field(root, "peer_audit");
     esp_err_t error = ESP_ERR_INVALID_ARG;
-    if (unique_fields(root) && ssid && strlen(ssid) > 0 && strlen(ssid) <= 32 &&
+    if (unique_fields(root) && (!audit || cJSON_IsBool(audit)) && ssid && strlen(ssid) > 0 && strlen(ssid) <= 32 &&
         password && strlen(password) >= 12 && strlen(password) <= 63 &&
         certificate && strncmp(certificate, "-----BEGIN CERTIFICATE-----", 27) == 0 &&
         key && strncmp(key, "-----BEGIN ", 11) == 0) {
         error = start_network(ssid, password);
         if (error == ESP_OK) {
+            peer_audit = cJSON_IsTrue(audit);
+            atomic_store(&peer_context, 0);
+            atomic_store(&peer_restore, 0);
+            atomic_store(&peer_denied, 0);
             httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
             config.servercert = (const unsigned char *)certificate;
             config.servercert_len = strlen(certificate) + 1;

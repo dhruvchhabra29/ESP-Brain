@@ -501,6 +501,18 @@ the device and end-to-end certificate validation is a deployment requirement
 for remote use. CGNAT, internet outages and power outages can affect reachability.
 Keep the device API off public port forwarding.
 
+To test a second physical device, run
+`python tests/hardware/peer_hotspot.py --port PORT --output /path/to/new/private-folder`
+from a local terminal. The bench creates a synthetic checkpoint, a temporary
+read grant and a one-day test CA. Join the displayed Wi-Fi network on the
+second device, transfer the generated client zip privately, unzip it and run
+`python3 peer_check.py` there. It verifies HTTPS and checkpoint bytes using
+the accompanying CA file. ESP32 counters distinguish an external client
+from the board's loopback test. The owner harness revokes the grant after
+successful context and restore requests, then waits for the external denial.
+The bundle contains a temporary synthetic-device access token. Discard it
+after the test. [Curl certificate trust guide](https://curl.se/docs/sslcerts.html)
+
 With the drive safely ejected from ESP Brain and mounted on a trusted computer,
 run the snapshot tool against its `esp-brain` directory. The tool verifies
 record manifests before encrypting the snapshot with AES-GCM and a separate

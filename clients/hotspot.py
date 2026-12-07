@@ -28,9 +28,10 @@ def expect(connection, marker, timeout=12):
     raise TimeoutError(f"Missing response: {marker.decode('ascii')}")
 
 
-def start(connection, ssid, password, certificate, key):
+def start(connection, ssid, password, certificate, key, *, peer_audit=False):
     frame = bytearray(json.dumps({
         "ssid": ssid, "password": password, "certificate": certificate, "key": key,
+        "peer_audit": peer_audit,
     }, separators=(",", ":")).encode())
     try:
         if len(frame) > 4096:
