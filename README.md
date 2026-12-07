@@ -91,7 +91,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M2 Knowledge vault and offline engine | Structured inbox, filtered offline search, rebuildable source index, and immutable wiki history |
 | M3 Context compiler and memory firewall | Project-scoped access, budgeted context, and offline checkpoint restore |
 | M4 NVIDIA NIM integration | Verified HTTPS adapter implemented, with mock-verified schema, quotas and recovery. Live provider verification pending. |
-| M5 Autonomous BrainKeeper | Planned |
+| M5 Autonomous BrainKeeper | Offline queue, reviewed evidence drafts, idempotent publication and archive receipts. Live semantic maintenance pending. |
 | M6 Knowledge health and intelligence cache | Planned |
 | M7 Dashboard, independent access and recovery | Planned |
 | M8 Automatic collection and cross-AI integration | Planned |
@@ -406,7 +406,31 @@ is respected up to one hour. The owner invokes `--live` again after the printed
 `retry_at` UTC epoch to resume a probe. Authentication and certificate failures
 pause the probe. Asynchronous HTTP 202 responses end the probe as unsupported.
 Local reads, search, context and checkpoint restore work with Wi-Fi off.
-Persistent ingestion and reviewed wiki changes are M5 work.
+BrainKeeper's offline review queue runs independently of the synthetic probe.
+
+### M5 offline BrainKeeper
+
+Each verified inbox record is a durable job. The storage worker scans up to
+four directory entries every 15 seconds while the drive is mounted. It stages
+one bounded evidence excerpt per unique project, topic and source hash under
+`esp-brain/v2/jobs/`. Identical reports keep their original source records.
+The worker never publishes a draft until the physical owner approves its
+SHA-256. Generated pages use the reserved `keeper-<inbox-id>` namespace.
+
+| Owner UART command | Result |
+|---|---|
+| `keeper-status ID` | Read the job phase, draft SHA-256 and published revision ID. |
+| `keeper-prepare ID` | Prepare a draft immediately or report the current job state. |
+| `keeper-review ID` | Return the exact draft bytes using `CLIENT_BODY N` framing. |
+| `keeper-approve ID SHA256` | Authorize publication of the reviewed draft bytes. |
+| `keeper-apply ID` | Apply an approved draft immediately or replay its receipt. |
+
+The worker writes the source-linked wiki revision first and archives the job
+by recording its revision ID. If interrupted between these writes, replay
+verifies the same wiki revision before recording the archive receipt. The
+raw inbox remains the canonical evidence. External semantic maintenance is
+pending. The [hardware workflow](tests/hardware/keeper_workflow.py) exercises
+the approval gate and restart behavior on a spare drive.
 
 ## Contributing
 

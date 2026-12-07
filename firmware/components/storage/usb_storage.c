@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "bootloader_random.h"
+#include "brain_keeper.h"
 #include "contribution.h"
 #include "driver/uart.h"
 #include "esp_heap_caps.h"
@@ -28,6 +29,7 @@
 #define COMMAND_QUEUE_SIZE 4
 #define USB_QUEUE_SIZE 8
 #define COMMAND_EXPIRY_US (10 * 1000 * 1000LL)
+#define KEEPER_INTERVAL_US (15 * 1000 * 1000LL)
 
 static const char *TAG = "usb_storage";
 
@@ -43,6 +45,7 @@ typedef struct {
     char id[STORE_ID_LENGTH + 1];
     storage_scope_t scope;
     guard_client_t client;
+    char digest[STORE_HASH_LENGTH + 1];
 } request_t;
 
 static const char *const state_names[] = {
@@ -74,6 +77,7 @@ static msc_host_vfs_handle_t volume;
 static storage_state_t state;
 static unsigned mounted_epoch;
 static record_store_t store, inbox, wiki, checkpoints;
+static record_store_t keeper_jobs;
 static char context_output[CONTEXT_MAX_BUDGET + 1];
 static vault_index_t source_index;
 static guard_db_t clients;
@@ -81,6 +85,9 @@ static bool clients_ready;
 static storage_upload_t upload;
 static atomic_bool upload_busy;
 static unsigned upload_generation;
+static bool keeper_ready;
+static unsigned keeper_cursor;
+static int64_t keeper_at;
 
 static void show_color(rgb_color_t color)
 {
@@ -156,6 +163,7 @@ static bool unmount_volume(void)
 {
     atomic_fetch_add(&generation, 1);
     source_index.valid = 0;
+    keeper_ready = false;
     if (volume) {
         esp_err_t error = msc_host_vfs_unregister(volume);
         if (error != ESP_OK) {
@@ -247,6 +255,17 @@ static void mount_volume(void)
         unmount_volume();
         transition(ERROR);
         return;
+    }
+
+    result = store_open_jobs(&keeper_jobs, MOUNT_PATH);
+    if (!result) {
+        result = recover_collection(&keeper_jobs, "jobs");
+    }
+    keeper_ready = !result;
+    keeper_cursor = 0;
+    keeper_at = esp_timer_get_time() + KEEPER_INTERVAL_US;
+    if (result) {
+        ESP_LOGW(TAG, "BrainKeeper journal unavailable: errno=%d", result);
     }
 
     atomic_fetch_add(&generation, 1);
@@ -365,6 +384,9 @@ static int save_report(const contribution_t *report)
 
 static int save_wiki_revision(void)
 {
+    if (strncmp(upload.scope.page, KEEPER_PAGE_PREFIX, sizeof(KEEPER_PAGE_PREFIX) - 1) == 0) {
+        return EACCES;
+    }
     const vault_revision_t revision = {
         .page = {upload.scope.project, upload.scope.topic, upload.scope.page},
         .parent = upload.parent[0] ? upload.parent : NULL,
@@ -379,6 +401,71 @@ static int save_wiki_revision(void)
                record.id, record.sha256, record.size);
     }
     return result;
+}
+
+static int maintain_report(const store_record_t *record, void *context)
+{
+    keeper_t *keeper = context;
+    keeper_status_t status;
+    int result = keeper_prepare(keeper, record->id, &status);
+    if (!result && status.phase == KEEPER_APPROVED) {
+        result = keeper_apply(keeper, record->id, &status);
+    }
+    if (result && result != ENODEV) {
+        ESP_LOGW(TAG, "BrainKeeper deferred a report: errno=%d", result);
+        return 0;
+    }
+    return result;
+}
+
+static keeper_t keeper_on_volume(void)
+{
+    return (keeper_t){&inbox, &wiki, &keeper_jobs, available_bytes, media_guard, NULL};
+}
+
+static void maintain_queue(void)
+{
+    keeper_t keeper = keeper_on_volume();
+    unsigned next;
+    int more;
+    int result = store_list_ids(&inbox, keeper_cursor, 4, maintain_report, media_guard,
+                                &keeper, &next, &more);
+    keeper_cursor = !result && more ? next : 0;
+}
+
+static int run_keeper(request_t *request)
+{
+    if (!keeper_ready) {
+        return EAGAIN;
+    }
+    keeper_t keeper = keeper_on_volume();
+    keeper_status_t status;
+    int error;
+    switch (request->command) {
+    case STORAGE_KEEPER_REVIEW:
+        error = keeper_review(&keeper, request->id, client_sink, request);
+        if (!error) {
+            printf("\nKEEPER_REVIEW %s\n", request->id);
+        }
+        return error;
+    case STORAGE_KEEPER_PREPARE:
+        error = keeper_prepare(&keeper, request->id, &status);
+        break;
+    case STORAGE_KEEPER_APPROVE:
+        error = keeper_approve(&keeper, request->id, request->digest, &status);
+        break;
+    case STORAGE_KEEPER_APPLY:
+        error = keeper_apply(&keeper, request->id, &status);
+        break;
+    default:
+        error = keeper_status(&keeper, request->id, &status);
+        break;
+    }
+    if (!error && !media_guard(NULL)) {
+        printf("KEEPER %s %s %s %s\n", request->id, keeper_phase_name(status.phase),
+               status.draft_hash[0] ? status.draft_hash : "-", status.revision[0] ? status.revision : "-");
+    }
+    return error;
 }
 
 static void update_client(const request_t *request)
@@ -678,6 +765,13 @@ static void run_request(request_t *request)
     case STORAGE_CLIENT_RESTORE:
         result = restore_client_context(request);
         break;
+    case STORAGE_KEEPER_STATUS:
+    case STORAGE_KEEPER_PREPARE:
+    case STORAGE_KEEPER_REVIEW:
+    case STORAGE_KEEPER_APPROVE:
+    case STORAGE_KEEPER_APPLY:
+        result = run_keeper(request);
+        break;
     case STORAGE_EJECT:
         transition(DRAINING);
         if (unmount_volume()) {
@@ -702,6 +796,7 @@ static void run_request(request_t *request)
         case ENOSPC: code = 507; break;
         case ENOENT: code = 404; break;
         case EEXIST: code = 409; break;
+        case EACCES: code = 403; break;
         case EINVAL: code = 400; break;
         case ETIMEDOUT: code = 408; break;
         case EAGAIN: code = 503; break;
@@ -736,6 +831,10 @@ static void storage_worker(void *arg)
                 request.command == STORAGE_CLIENT_ADD) {
                 atomic_store(&upload_busy, false);
             }
+        }
+        if (state == READY && keeper_ready && esp_timer_get_time() >= keeper_at) {
+            maintain_queue();
+            keeper_at = esp_timer_get_time() + KEEPER_INTERVAL_US;
         }
     }
 }
@@ -820,6 +919,17 @@ esp_err_t usb_storage_submit_scoped(storage_command_t command, const char *value
 esp_err_t usb_storage_submit(storage_command_t command, const char *id, unsigned offset)
 {
     return usb_storage_submit_scoped(command, id, offset, NULL);
+}
+
+esp_err_t usb_storage_approve(const char *id, const char *digest)
+{
+    if (!store_valid_id(id) || !guard_valid_hex(digest)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    request_t request = {.command = STORAGE_KEEPER_APPROVE, .generation = atomic_load(&generation)};
+    strcpy(request.id, id);
+    strcpy(request.digest, digest);
+    return enqueue(&request);
 }
 
 storage_upload_t *usb_storage_begin_upload(void)

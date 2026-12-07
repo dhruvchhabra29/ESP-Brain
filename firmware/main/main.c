@@ -312,6 +312,21 @@ static void submit_line(char *line)
         result = start_nim_probe(NULL);
     } else if (strncmp(line, "nim-live ", 9) == 0) {
         result = start_nim_probe(line + 9);
+    } else if (strncmp(line, "keeper-status ", 14) == 0) {
+        result = usb_storage_submit(STORAGE_KEEPER_STATUS, line + 14, 0);
+    } else if (strncmp(line, "keeper-prepare ", 15) == 0) {
+        result = usb_storage_submit(STORAGE_KEEPER_PREPARE, line + 15, 0);
+    } else if (strncmp(line, "keeper-review ", 14) == 0) {
+        result = usb_storage_submit(STORAGE_KEEPER_REVIEW, line + 14, 0);
+    } else if (strncmp(line, "keeper-apply ", 13) == 0) {
+        result = usb_storage_submit(STORAGE_KEEPER_APPLY, line + 13, 0);
+    } else if (strncmp(line, "keeper-approve ", 15) == 0) {
+        char *id = line + 15;
+        char *digest = strchr(id, ' ');
+        if (digest) {
+            *digest++ = 0;
+        }
+        result = usb_storage_approve(id, digest);
     } else if (strcmp(line, "status") == 0) {
         result = usb_storage_submit(STORAGE_STATUS, NULL, 0);
     } else if (strncmp(line, "client-grant ", 13) == 0 || strncmp(line, "client-revoke ", 14) == 0 ||
@@ -373,7 +388,8 @@ static void submit_line(char *line)
              "inbox-demo, inbox-add, inbox-read, inbox-meta, inbox-find, inbox-duplicate, "
              "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta, "
              "client-grant, client-revoke, client-find, client-read, client-meta, "
-             "client-add, client-context, client-checkpoint, client-restore, nim-status, nim-mock, nim-live");
+             "client-add, client-context, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
+             "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply");
         return;
     }
 

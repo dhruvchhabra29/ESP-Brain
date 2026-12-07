@@ -32,10 +32,16 @@ typedef enum {
     STORAGE_CLIENT_CHECKPOINT,
     STORAGE_CLIENT_RESTORE,
     STORAGE_CLIENT_ADD,
+    STORAGE_KEEPER_STATUS,
+    STORAGE_KEEPER_PREPARE,
+    STORAGE_KEEPER_REVIEW,
+    STORAGE_KEEPER_APPROVE,
+    STORAGE_KEEPER_APPLY,
 } storage_command_t;
 
 esp_err_t usb_storage_start(void);
 esp_err_t usb_storage_submit(storage_command_t command, const char *id, unsigned offset);
+esp_err_t usb_storage_approve(const char *id, const char *digest);
 
 
 typedef struct {

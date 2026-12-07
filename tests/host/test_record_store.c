@@ -1,5 +1,6 @@
 #include "brain_context.h"
 #include "brain_guard.h"
+#include "brain_keeper.h"
 #include "contribution.h"
 #include "record_store.h"
 #include "vault.h"
@@ -414,6 +415,44 @@ static void test_vault(const char *mount)
 
 }
 
+static void test_keeper(const char *mount)
+{
+    record_store_t inbox, wiki, jobs;
+    assert(store_open_inbox(&inbox, mount) == 0);
+    assert(store_open_wiki(&wiki, mount) == 0);
+    assert(store_open_jobs(&jobs, mount) == 0);
+    keeper_t keeper = {&inbox, &wiki, &jobs, ample_space, NULL, NULL};
+    const char evidence[] = "<script>untrusted</script>\n# progress evidence";
+    contribution_t report = { .project_id = "keeper-test", .topic = "work", .source_id = "first",
+        .contributor = "test", .title = "A report", .source = evidence, .source_size = sizeof(evidence) - 1 };
+    store_record_t source, second;
+    keeper_status_t status;
+    assert(contribution_save(&inbox, &report, ample_space, NULL, NULL, &source, &replayed) == 0);
+    assert(keeper_status(&keeper, source.id, &status) == 0 && status.phase == KEEPER_QUEUED);
+    assert(keeper_prepare(&keeper, source.id, &status) == 0 && status.phase == KEEPER_REVIEW);
+    assert(keeper_apply(&keeper, source.id, &status) == 0 && status.phase == KEEPER_REVIEW);
+    assert(keeper_approve(&keeper, source.id, sha, &status) == EINVAL);
+    output_t draft = {0};
+    assert(keeper_review(&keeper, source.id, collect, &draft) == 0);
+    assert(strstr(draft.bytes, "\n    <script>untrusted</script>\n"));
+    char digest[STORE_HASH_LENGTH + 1];
+    assert(store_sha256(draft.bytes, draft.length, digest) == 0);
+    assert(keeper_approve(&keeper, source.id, digest, &status) == 0 && status.phase == KEEPER_APPROVED);
+    assert(store_open_jobs(&jobs, mount) == 0);
+    assert(keeper_status(&keeper, source.id, &status) == 0 && status.phase == KEEPER_APPROVED);
+    assert(keeper_apply(&keeper, source.id, &status) == 0 && status.phase == KEEPER_ARCHIVED);
+    char revision[STORE_ID_LENGTH + 1];
+    strcpy(revision, status.revision);
+    assert(keeper_apply(&keeper, source.id, &status) == 0 && strcmp(status.revision, revision) == 0);
+    report.source_id = "second";
+    assert(contribution_save(&inbox, &report, ample_space, NULL, NULL, &second, &replayed) == 0);
+    assert(keeper_prepare(&keeper, second.id, &status) == 0 && status.phase == KEEPER_DUPLICATE);
+    report.topic = "other";
+    report.source_id = "third";
+    assert(contribution_save(&inbox, &report, ample_space, NULL, NULL, &second, &replayed) == 0);
+    assert(keeper_prepare(&keeper, second.id, &status) == 0 && status.phase == KEEPER_REVIEW);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -485,6 +524,7 @@ int main(int argc, char **argv)
     snprintf(vault_mount, sizeof(vault_mount), "%s/vault", argv[1]);
     assert(mkdir(vault_mount, 0700) == 0);
     test_vault(vault_mount);
+    test_keeper(vault_mount);
     test_guard();
-    puts("record_store: SHA-256, readback, retry, recovery, export, corruption, headroom, interrupted saves, v2 contributions, source index, wiki revisions, client guard, context budgets, and checkpoint tests passed");
+    puts("record_store: journal, vault, guard, context, checkpoint, and BrainKeeper review tests passed");
 }

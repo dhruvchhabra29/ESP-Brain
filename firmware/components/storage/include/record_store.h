@@ -45,6 +45,7 @@ typedef int (*store_match_t)(const store_record_t *record, void *context);
 // An optional guard returns an errno to cancel at the next checked I/O boundary.
 int store_open(record_store_t *store, const char *trusted_mount);
 int store_open_checkpoints(record_store_t *store, const char *trusted_mount);
+int store_open_jobs(record_store_t *store, const char *trusted_mount);
 int store_open_wiki(record_store_t *store, const char *trusted_mount);
 int store_open_inbox(record_store_t *store, const char *trusted_mount);
 int store_recover(record_store_t *store, store_guard_t guard, void *context,
@@ -77,3 +78,7 @@ int store_find_filtered(record_store_t *store, const char *keyword, unsigned off
                         void *context, unsigned *next, int *more);
 int store_valid_keyword(const char *word);
 int store_valid_id(const char *id);
+// Enumerate committed IDs without opening bodies. Offset is in directory entries.
+int store_list_ids(record_store_t *store, unsigned offset, unsigned limit,
+                   store_match_t match, store_guard_t guard, void *context,
+                   unsigned *next, int *more);

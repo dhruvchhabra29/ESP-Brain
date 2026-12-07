@@ -107,6 +107,11 @@ int store_open_checkpoints(record_store_t *store, const char *trusted_mount)
     return open_collection(store, trusted_mount, "v2/checkpoints", 1);
 }
 
+int store_open_jobs(record_store_t *store, const char *trusted_mount)
+{
+    return open_collection(store, trusted_mount, "v2/jobs", 0);
+}
+
 static int read_file(const char *path, void *data, size_t capacity, size_t *size)
 {
     FILE *file = fopen(path, "rb");
@@ -428,6 +433,51 @@ static int entry_id(const char *name, const char *suffix, char *id)
     memcpy(id, name, STORE_ID_LENGTH);
     id[STORE_ID_LENGTH] = 0;
     return store_valid_id(id);
+}
+
+int store_list_ids(record_store_t *store, unsigned offset, unsigned limit,
+                   store_match_t match, store_guard_t guard, void *context,
+                   unsigned *next, int *more)
+{
+    if (!limit || limit > STORE_SEARCH_SCAN || offset > UINT_MAX - limit || !match) {
+        return EINVAL;
+    }
+    DIR *directory = opendir(store->records);
+    if (!directory) {
+        return errno;
+    }
+    *next = offset;
+    *more = 0;
+    int error;
+    unsigned skipped = 0;
+    while (!(error = check_guard(guard, context))) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (!entry) {
+            error = errno;
+            break;
+        }
+        if (skipped < offset) {
+            ++skipped;
+            continue;
+        }
+        if (*next - offset == limit) {
+            *more = 1;
+            break;
+        }
+        ++*next;
+        store_record_t entry_record = {0};
+        if (entry_id(entry->d_name, "", entry_record.id)) {
+            error = match(&entry_record, context);
+            if (error) {
+                break;
+            }
+        }
+    }
+    if (closedir(directory) != 0 && !error) {
+        error = errno;
+    }
+    return error;
 }
 
 int store_recover(record_store_t *store, store_guard_t guard, void *context,
