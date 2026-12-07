@@ -243,7 +243,7 @@ static int collect_candidate(const store_record_t *record, void *context)
     return 0;
 }
 
-static int hybrid_candidate(const store_record_t *entry, void *context)
+static int context_candidate(const store_record_t *entry, void *context)
 {
     scan_t *scan = context;
     store_record_t record;
@@ -268,7 +268,7 @@ static int scan_collection(scan_t *scan)
     int more = 1;
     for (unsigned page = 0; page < HYBRID_SCAN_PAGES && more; ++page) {
         unsigned next;
-        int error = store_list_ids(scan->collection, offset, STORE_SEARCH_SCAN, hybrid_candidate,
+        int error = store_list_ids(scan->collection, offset, STORE_SEARCH_SCAN, context_candidate,
                                    scan_guard, scan, &next, &more);
         if (error) {
             return error;
@@ -298,11 +298,12 @@ static int render(const scan_t *scan, char *output, size_t *size)
     if (query->json) {
         written = snprintf(output, limit + 1,
                           "{\"schema_version\":1,\"project\":\"%s\",\"mode\":\"%s\","
-                          "\"coverage\":\"bounded\"%s,\"sources\":[", query->project, mode,
+                          "\"coverage\":\"%s\"%s,\"sources\":[", query->project, mode,
+                          query->source_id ? "exact-inbox" : "bounded",
                           query->hybrid ? ",\"ranking\":\"hybrid-trigram-v1\"" : "");
     } else {
-        written = snprintf(output, limit + 1, "# Context for %s\n\nMode: %s. Bounded source scan.\n",
-                           query->project, mode);
+        written = snprintf(output, limit + 1, "# Context for %s\n\nMode: %s. %s.\n",
+                           query->project, mode, query->source_id ? "Exact inbox source" : "Bounded source scan");
     }
     const char *footer_true = query->json ? "],\"budget_truncated\":true}\n" : "\nBudget truncated.\n";
     const char *footer_false = query->json ? "],\"budget_truncated\":false}\n" : "\nEnd of context.\n";
@@ -352,6 +353,7 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
 {
     if (!query || !contribution_valid_identifier(query->project) ||
         (query->topic && !contribution_valid_identifier(query->topic)) ||
+        (query->source_id && (!store_valid_id(query->source_id) || query->keyword || query->hybrid)) ||
         (query->hybrid ? !context_valid_hybrid_query(query->keyword) :
                          (query->keyword && !store_valid_keyword(query->keyword))) ||
         !contribution_valid_date(query->from_date) || !contribution_valid_date(query->to_date) ||
@@ -361,6 +363,15 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
         return EINVAL;
     }
     scan_t scan = {.query = query, .collection = inbox, .inbox = inbox, .guard = guard, .context = context};
+    if (query->source_id) {
+        store_record_t entry = {0};
+        strcpy(entry.id, query->source_id);
+        int error = scan_guard(&scan);
+        if (!error) {
+            error = context_candidate(&entry, &scan);
+        }
+        return error ? error : scan.count ? render(&scan, output, size) : ENOENT;
+    }
     if (query->hybrid) {
         parse_hybrid_terms(&scan);
     }

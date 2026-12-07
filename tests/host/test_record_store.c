@@ -493,6 +493,17 @@ static void test_health_cache(const char *mount)
         .budget = 1024, .json = 1, .hybrid = 1};
     assert(context_compile(&inbox, &wiki, &hybrid, NULL, NULL, package, sizeof(package), &length) == 0);
     assert(strstr(package, "hybrid-trigram-v1") && strstr(package, source.id));
+    context_query_t exact = {.project = "health", .topic = "testing", .source_id = source.id,
+        .budget = 1024, .json = 1};
+    assert(context_compile(&inbox, &wiki, &exact, NULL, NULL, package, sizeof(package), &length) == 0);
+    assert(strstr(package, "exact-inbox") && strstr(package, source.id));
+    exact.project = "foreign";
+    assert(context_compile(&inbox, &wiki, &exact, NULL, NULL, package, sizeof(package), &length) == ENOENT);
+    exact.project = "health";
+    exact.from_date = "2024-03-01";
+    assert(context_compile(&inbox, &wiki, &exact, NULL, NULL, package, sizeof(package), &length) == ENOENT);
+    exact.keyword = "evidence";
+    assert(context_compile(&inbox, &wiki, &exact, NULL, NULL, package, sizeof(package), &length) == EINVAL);
     keeper_t keeper = {&inbox, &wiki, NULL, ample_space, NULL, NULL};
     brain_health_t health;
     assert(brain_health_scan(&keeper, 1, 0, "2024-04-30", 60, &health) == 0);

@@ -164,9 +164,17 @@ static int parse_request(storage_access_t *access, const cJSON *input, const cha
             return EINVAL;
         }
         access->scope.hybrid = cJSON_IsTrue(hybrid);
-        access->selector = string(input, "keyword");
-        if (access->scope.hybrid ? !context_valid_hybrid_query(access->selector) :
-            (field(input, "keyword") && !store_valid_keyword(access->selector))) {
+        if (field(input, "source_id")) {
+            access->selector = string(input, "source_id");
+            if (!store_valid_id(access->selector) || field(input, "keyword") || access->scope.hybrid) {
+                return EINVAL;
+            }
+            access->scope.exact_source = 1;
+        } else {
+            access->selector = string(input, "keyword");
+        }
+        if (!access->scope.exact_source && (access->scope.hybrid ? !context_valid_hybrid_query(access->selector) :
+            (field(input, "keyword") && !store_valid_keyword(access->selector)))) {
             return EINVAL;
         }
         const cJSON *budget = field(input, "budget");

@@ -34,7 +34,7 @@ static const char *text(const cJSON *root, const char *key)
 }
 
 static int post(const char *certificate, const char *client_id, const char *token,
-                const char *project, exchange_t *reply)
+                const char *project, const char *source, exchange_t *reply)
 {
     const esp_http_client_config_t config = {
         .url = "https://192.168.4.1/v1/context",
@@ -48,9 +48,11 @@ static int post(const char *certificate, const char *client_id, const char *toke
     if (!client) {
         return -1;
     }
-    char bearer[80], body[120];
+    char bearer[80], body[160];
     snprintf(bearer, sizeof(bearer), "Bearer %s", token);
-    int size = snprintf(body, sizeof(body), "{\"project\":\"%s\",\"budget\":512,\"json\":true}", project);
+    int size = source ? snprintf(body, sizeof(body), "{\"project\":\"%s\",\"budget\":512,\"source_id\":\"%s\"}",
+                                 project, source)
+                      : snprintf(body, sizeof(body), "{\"project\":\"%s\",\"budget\":512}", project);
     reply->size = 0;
     esp_err_t result = esp_http_client_set_header(client, "Authorization", bearer);
     wipe(bearer, sizeof(bearer));
@@ -91,26 +93,29 @@ esp_err_t brain_link_check(char *frame, size_t size)
     wipe(frame, size);
     const char *certificate = text(root, "certificate"), *client = text(root, "client");
     const char *token = text(root, "token"), *project = text(root, "project");
+    const char *source = text(root, "source");
     const cJSON *epoch = cJSON_GetObjectItemCaseSensitive(root, "utc");
     esp_err_t result = ESP_ERR_INVALID_ARG;
     if (certificate && strncmp(certificate, "-----BEGIN CERTIFICATE-----", 27) == 0 &&
         contribution_valid_identifier(client) && guard_valid_hex(token) &&
         contribution_valid_identifier(project) && strcmp(project, "link-denied") &&
+        (!cJSON_GetObjectItemCaseSensitive(root, "source") || store_valid_id(source)) &&
         cJSON_IsNumber(epoch) && epoch->valuedouble >= 1735689600 && epoch->valuedouble <= 4102444799) {
         struct timeval clock = {.tv_sec = (time_t)epoch->valuedouble};
         if (settimeofday(&clock, NULL) == 0) {
             exchange_t *reply = calloc(1, sizeof(*reply));
             if (reply) {
-                int authorized = post(certificate, client, token, project, reply);
+                int authorized = post(certificate, client, token, project, source, reply);
                 char expected[96];
                 snprintf(expected, sizeof(expected), "\"project\":\"%s\"", project);
-                bool scoped = authorized == 200 && strstr(reply->body, expected);
+                bool scoped = authorized == 200 && strstr(reply->body, expected) &&
+                              (!source || strstr(reply->body, source));
                 vTaskDelay(pdMS_TO_TICKS(250));
-                int denied = post(certificate, client, token, "link-denied", reply);
+                int denied = post(certificate, client, token, "link-denied", source, reply);
                 vTaskDelay(pdMS_TO_TICKS(250));
                 static const char fixture_bad_token[] =
                     "0000000000000000000000000000000000000000000000000000000000000000";
-                int rejected = post(certificate, client, fixture_bad_token, project, reply);
+                int rejected = post(certificate, client, fixture_bad_token, project, source, reply);
                 printf("LINK_CHECK authorized=%d scoped=%d denied=%d rejected=%d\n",
                        authorized, scoped, denied, rejected);
                 result = scoped && denied == 403 && rejected == 401 ? ESP_OK : ESP_FAIL;

@@ -122,7 +122,7 @@ def workflow(port, output, timeout):
                                   f"{len(fixture)} Secondary client fixture", fixture, b"INBOX")
             grant(author, author_token, "read-contribute")
             checkpoint, digest, _ = save_checkpoint(
-                port, f"client-checkpoint {author} {author_token} {project} {topic} * json 2048 current"
+                port, f"client-checkpoint {author} {author_token} {project} {topic} @{source} json 2048 current"
             )
             revoke(author)
             grant(reader, token, "read")

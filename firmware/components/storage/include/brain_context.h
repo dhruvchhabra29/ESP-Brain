@@ -10,6 +10,7 @@ typedef struct {
     const char *project;
     const char *topic;
     const char *keyword;
+    const char *source_id; // Optional exact inbox source, mutually exclusive with keyword ranking.
     const char *from_date;
     const char *to_date;
     size_t budget; // ASCII output: byte and character counts are equal.

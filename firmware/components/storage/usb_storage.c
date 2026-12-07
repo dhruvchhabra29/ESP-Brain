@@ -582,7 +582,8 @@ static int compile_client_context(request_t *request)
     const context_query_t query = {
         .project = request->scope.project,
         .topic = request->scope.topic[0] ? request->scope.topic : NULL,
-        .keyword = request->id[0] ? request->id : NULL,
+        .keyword = !request->scope.exact_source && request->id[0] ? request->id : NULL,
+        .source_id = request->scope.exact_source ? request->id : NULL,
         .budget = request->scope.budget,
         .json = request->scope.json,
         .history = request->scope.history,
@@ -739,7 +740,9 @@ static int storage_exchange(request_t *request)
     const char *selector = access->selector;
     const context_query_t query = {
         .project = scope->project, .topic = scope->topic[0] ? scope->topic : NULL,
-        .keyword = selector, .budget = scope->budget, .json = scope->json, .history = scope->history,
+        .keyword = scope->exact_source ? NULL : selector,
+        .source_id = scope->exact_source ? selector : NULL,
+        .budget = scope->budget, .json = scope->json, .history = scope->history,
         .hybrid = scope->hybrid,
         .from_date = scope->from_date[0] ? scope->from_date : NULL,
         .to_date = scope->to_date[0] ? scope->to_date : NULL,
@@ -1284,6 +1287,7 @@ esp_err_t usb_storage_submit_client(storage_command_t command, const guard_clien
     if (value) {
         bool keyword = command == STORAGE_CLIENT_FIND || command == STORAGE_CLIENT_CONTEXT ||
                        command == STORAGE_CLIENT_CHECKPOINT;
+        keyword = keyword && !request.scope.exact_source;
         bool valid = keyword ? store_valid_keyword(value) : store_valid_id(value);
         if (keyword && request.scope.hybrid) {
             valid = context_valid_hybrid_query(value);

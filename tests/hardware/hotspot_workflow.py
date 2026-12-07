@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from usb_persistence import expect, reset, send
+from vault_workflow import upload
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from clients.hotspot import connect, start
@@ -31,6 +32,9 @@ def main():
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         reset(port)
         expect(port, b"usb_storage: READY")
+        body = b"# Synthetic hotspot report\nAuthorized exact-source context.\n"
+        source = upload(port, f"inbox-add link-fixture storage uart {secrets.token_hex(4)} - - "
+                              f"{len(body)} Hotspot fixture", body, b"INBOX")
         token = secrets.token_hex(32)
         digest = hashlib.sha256(token.encode()).hexdigest()
         send(port, f"client-grant link-reader link-fixture read {digest}")
@@ -47,7 +51,7 @@ def main():
             send(port, "status")
             expect(port, b"STATE READY")
             frame = bytearray(json.dumps({"certificate": certificate.read_text(), "client": "link-reader",
-                                          "project": "link-fixture", "token": token,
+                                          "project": "link-fixture", "token": token, "source": source,
                                           "utc": int(time.time())}, separators=(",", ":")).encode())
             try:
                 send(port, f"link-check {len(frame)}")

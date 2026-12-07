@@ -13,7 +13,7 @@ passed as `--trust` must authenticate the selected address.
 | `/v1/status` | None | Device storage state and API version |
 | `/v1/search` | Optional `kind`, `topic`, `keyword` | Up to eight scoped matches from a bounded scan |
 | `/v1/read` and `/v1/meta` | `id`, optional `kind` and `topic` | Exact record or metadata bytes |
-| `/v1/context` | Optional `topic`, `keyword`, `budget`, `json`, `history`, `from`, `to` | Budgeted context package |
+| `/v1/context` | Optional `topic`, `keyword`, `source_id`, `budget`, `json`, `history`, `from`, `to` | Budgeted context package |
 | `/v1/contribute` | `topic`, `source_id`, `title`, `body`, optional `created_at` and `evidence_date` | Durable receipt and replay flag |
 | `/v1/checkpoint` | Same as context, with `topic` required | Durable checkpoint receipt |
 | `/v1/restore` | `topic`, optional `id` | Exact chosen or latest checkpoint |
@@ -26,6 +26,10 @@ HTTP 429 by waiting at least the indicated `Retry-After` duration. The host
 client paces its own requests. Record IDs and digests are hexadecimal.
 The API supports 256–4096 bytes for context and up to 8192 UTF-8 bytes per
 contribution. A replay with the same report content returns the same ID.
+Choose `source_id` for an exact authorized inbox report regardless of its
+position in directory scans. Use it without a keyword or hybrid ranking.
+The same source selector works when creating a checkpoint. Over UART, put
+`@SOURCE_ID` in the keyword position of `client-context` or `client-checkpoint`.
 
 ## Reviewed assistant reports
 

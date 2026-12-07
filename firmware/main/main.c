@@ -303,6 +303,13 @@ static esp_err_t submit_context(char *line)
     scope.json = strcmp(format, "json") == 0;
     scope.history = strcmp(mode, "history") == 0;
     scope.hybrid = hybrid;
+    if (keyword[0] == '@') {
+        if (hybrid || !store_valid_id(keyword + 1)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        scope.exact_source = 1;
+        ++keyword;
+    }
     if (hybrid) {
         for (char *at = keyword; *at; ++at) {
             if (*at == '+') {

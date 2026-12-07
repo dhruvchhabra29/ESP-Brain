@@ -11,12 +11,12 @@ from clients.peer_check import check
 
 class PeerCheckTest(unittest.TestCase):
     def test_checkpoint_and_revocation(self):
-        checkpoint = b'{"fixture":"checkpoint"}'
         source = "a" * 32
+        checkpoint = json.dumps({"sources": [{"id": source}]}).encode()
         link = Mock()
         link.request.side_effect = [
             BrainLinkError(403),
-            json.dumps({"sources": [{"id": source}]}).encode(),
+            checkpoint,
             checkpoint,
             BrainLinkError(401),
         ]
@@ -26,6 +26,7 @@ class PeerCheckTest(unittest.TestCase):
             check(link, settings, 30)
         self.assertEqual([invocation.args[0] for invocation in link.request.call_args_list],
                          ["context", "context", "restore", "restore"])
+        self.assertEqual(link.request.call_args_list[1].kwargs["source_id"], source)
 
     def test_wrong_project_must_be_denied(self):
         link = Mock()

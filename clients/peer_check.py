@@ -21,13 +21,15 @@ def check(link, config, timeout):
             raise
     else:
         raise RuntimeError("A request outside the project scope succeeded")
-    body = link.request("context", project=project, topic=topic, budget=2048)
+    body = link.request("context", project=project, topic=topic, source_id=source, budget=2048)
     context = json.loads(body)
     if len(body) > 2048 or not any(record["id"] == source for record in context["sources"]):
         raise RuntimeError("The authorized context is missing the fixture")
     checkpoint = link.request("restore", project=project, topic=topic, id=config["checkpoint"])
     if hashlib.sha256(checkpoint).hexdigest() != config["checkpoint_hash"]:
         raise RuntimeError("The restored checkpoint differs from the fixture")
+    if checkpoint != body:
+        raise RuntimeError("The restored checkpoint does not contain the same context")
     print("Verified TLS, project scope, context and checkpoint.", flush=True)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
