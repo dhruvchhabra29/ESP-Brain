@@ -8,13 +8,13 @@ user-owned wiki and compile a compact, evidence-linked handoff for the next
 assistant. The appliance is designed to accept reports, maintain knowledge,
 enforce access, and retrieve context while the original computer is off.
 
-> **Current status:** The USB storage bench is built and verified on hardware.
-> The UART bench supports checksummed FAT32 records, structured report intake,
-> a source-linked wiki, project/topic search, duplicate detection, and software
-> mount/eject. M3 adds scoped client access, budgeted context compilation,
-> and persistent checkpoint restore. M4 adds the optional NVIDIA NIM adapter
-> and a synthetic inference bench. Authenticated live inference remains to
-> be verified. Use synthetic data on a spare, backed-up drive.
+> **Current status:** The ESP32 bench has verified persistent FAT32 records,
+> scoped offline context, reviewed knowledge publication with a mock provider,
+> and certificate-verified HTTPS requests on the device's own network stack.
+> The repository includes a local dashboard, encrypted snapshot tools, REST
+> and MCP clients, and retrieval and release verification harnesses. Authenticated
+> NVIDIA inference, a separate network client, and production storage and
+> recovery remain deployment checks. Use synthetic data on a spare drive.
 
 ## Architecture
 
