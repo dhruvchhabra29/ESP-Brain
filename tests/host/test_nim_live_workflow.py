@@ -67,6 +67,22 @@ class LiveWorkflowTest(unittest.TestCase):
         self.assertIn("reboot-readback=verified", log)
         self.assertTrue(any(call.args[1].startswith("keeper-approve ") for call in send.call_args_list))
 
+    def test_retry_checks_retained_fixture_before_transmission(self):
+        evidence = nim_live_workflow.fixture("0123456789")
+        digest = hashlib.sha256(evidence).hexdigest()
+        source = "c" * 32
+        with (patch.object(nim_live_workflow, "read_report", return_value=evidence),
+              patch.object(nim_live_workflow, "request_live", return_value=b"wait") as invoke,
+              patch.object(nim_live_workflow, "verify_report"),
+              patch.object(nim_live_workflow, "upload") as upload,
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, "verified synthetic fixture"):
+                nim_live_workflow.workflow(object(), {}, source, "0" * 64)
+            invoke.assert_not_called()
+            self.assertEqual(nim_live_workflow.workflow(object(), {}, source, digest), 1)
+            invoke.assert_called_once()
+            upload.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,8 @@ from usb_persistence import expect, reset, send
 
 STATUS = rb"NIM result=([a-z-]+) phase=[0-9]+ attempts=[0-9]+ requests=[0-9]+ reserved=[0-9]+ reported=[0-9]+ retry_at=[0-9]+"
 HEAP = rb"NIM_HEAP minimum_internal=[0-9]+ free_internal=[0-9]+ elapsed_ms=[0-9]+"
+DIAGNOSTIC = (rb"NIM_DIAG (?:wifi=(?:connected|timeout|disconnected reason=[0-9]+|driver esp=[0-9]+)"
+              rb"|http=[0-9]+|transport=https-(?:open|write|headers|read)(?: esp=-?[0-9]+ tls=-?[0-9]+ verify=-?[0-9]+)?)")
 
 
 def receive(port, pattern, timeout=15):
@@ -23,6 +25,8 @@ def receive(port, pattern, timeout=15):
         match = re.fullmatch(pattern, line)
         if match:
             return match
+        if re.fullmatch(DIAGNOSTIC, line):
+            print(line.decode("ascii"), flush=True)
         if line.startswith(b"ERR "):
             raise RuntimeError("The device rejected the probe command")
     raise TimeoutError("The ESP32 did not finish the NIM probe in time")

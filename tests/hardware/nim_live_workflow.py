@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import re
 import secrets
 
 import serial
@@ -12,27 +13,42 @@ from usb_persistence import expect, reset, send
 from vault_workflow import line_matching, upload
 
 
-def verify_report(port, source, evidence):
+def fixture(marker):
+    return (f"# Synthetic storage report {marker}\n"
+            "The test fixture saved a 43-byte sample and restored identical bytes over USB.\n"
+            "This is synthetic evidence for a hardware integration test.\n").encode()
+
+
+def read_report(port, source, size):
     send(port, f"inbox-read {source}")
     port.timeout = 5
     try:
-        original = port.read(len(evidence))
+        original = port.read(size)
     finally:
         port.timeout = 0.25
     expect(port, f"INBOX_READ {source}".encode())
+    return original
+
+
+def verify_report(port, source, evidence):
+    original = read_report(port, source, len(evidence))
     if original != evidence:
         raise RuntimeError("Synthetic report bytes differ from the saved evidence")
 
 
-def workflow(port, credentials):
-    marker = secrets.token_hex(5)
-    evidence = (f"# Synthetic storage report {marker}\n"
-                "The test fixture saved a 43-byte sample and restored identical bytes over USB.\n"
-                "This is synthetic evidence for a hardware integration test.\n").encode()
-    digest = hashlib.sha256(evidence).hexdigest()
-    source = upload(port, f"inbox-add nim-live fixture uart-bench {marker} - - "
-                         f"{len(evidence)} Synthetic inference test", evidence, b"INBOX")
-    verify_report(port, source, evidence)
+def workflow(port, credentials, source=None, digest=None):
+    if source:
+        evidence = read_report(port, source, len(fixture("0" * 10)))
+        marker = re.match(rb"# Synthetic storage report ([0-9a-f]{10})\n", evidence)
+        if not marker or evidence != fixture(marker[1].decode()) or hashlib.sha256(evidence).hexdigest() != digest:
+            raise RuntimeError("The retained source is not the verified synthetic fixture")
+    else:
+        marker = secrets.token_hex(5)
+        evidence = fixture(marker)
+        digest = hashlib.sha256(evidence).hexdigest()
+        source = upload(port, f"inbox-add nim-live fixture uart-bench {marker} - - "
+                             f"{len(evidence)} Synthetic inference test", evidence, b"INBOX")
+        verify_report(port, source, evidence)
     credentials.update(source=source, source_hash=digest, disable_thinking=True, input_limit=2048)
     try:
         outcome = request_live(port, credentials)
@@ -76,7 +92,12 @@ def workflow(port, credentials):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True)
+    parser.add_argument("--resume", nargs=2, metavar=("SOURCE_ID", "SHA256"),
+                        help="Retry the same verified synthetic fixture after the retry time")
     args = parser.parse_args()
+    if args.resume and (not re.fullmatch(r"[0-9a-f]{32}", args.resume[0]) or
+                        not re.fullmatch(r"[0-9a-f]{64}", args.resume[1])):
+        parser.error("--resume requires a valid source ID and SHA-256")
     credentials = read_credentials()
     port = serial.Serial(baudrate=115200, timeout=0.25, write_timeout=3)
     port.port = args.port
@@ -86,7 +107,7 @@ def main():
             reset(port)
             expect(port, b"usb_storage: READY")
             try:
-                return workflow(port, credentials)
+                return workflow(port, credentials, *(args.resume or ()))
             finally:
                 send(port, "eject")
                 expect(port, b"EJECTED safe to remove")

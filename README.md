@@ -449,6 +449,9 @@ terminal. It prompts for Wi-Fi and the NIM key, submits one synthetic report,
 checks that its exact bytes survive, and displays the proposal for approval.
 On approval it verifies the archived revision and original source after
 reboot. A failed attempt prints the retained report ID and SHA-256 for retry.
+Pass those values to `--resume SOURCE_ID SHA256` after the displayed retry
+time. Network diagnostics show connection stages and numeric status without
+including credentials or provider response bodies.
 
 ### M6 knowledge health and cache
 

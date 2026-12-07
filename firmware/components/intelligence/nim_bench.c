@@ -64,6 +64,11 @@ typedef struct {
     char binding[STORE_HASH_LENGTH + 1];
 } report_state_t;
 
+typedef struct {
+    EventGroupHandle_t events;
+    atomic_uint disconnect_reason;
+} wifi_probe_t;
+
 static void wipe(void *data, size_t size)
 {
     volatile unsigned char *byte = data;
@@ -156,11 +161,13 @@ void nim_bench_status(void)
 
 static void on_wifi(void *arg, esp_event_base_t event, int32_t id, void *data)
 {
-    (void)data;
+    wifi_probe_t *probe = arg;
     if (event == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        xEventGroupSetBits(arg, NIM_GOT_IP);
+        xEventGroupSetBits(probe->events, NIM_GOT_IP);
     } else if (event == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        xEventGroupSetBits(arg, NIM_DISCONNECTED);
+        const wifi_event_sta_disconnected_t *disconnected = data;
+        atomic_store(&probe->disconnect_reason, disconnected ? disconnected->reason : 0);
+        xEventGroupSetBits(probe->events, NIM_DISCONNECTED);
     }
 }
 
@@ -216,14 +223,20 @@ static ai_result_t https_exchange(const ai_config_t *config, const char *body,
     }
     int64_t deadline = esp_timer_get_time() + NIM_HTTP_MS * 1000LL;
     ai_result_t result = AI_NETWORK;
-    if (error != ESP_OK || esp_http_client_open(client, (int)size) != ESP_OK) {
+    const char *stage = "https-open";
+    if (error == ESP_OK) {
+        error = esp_http_client_open(client, (int)size);
+    }
+    if (error != ESP_OK) {
         int tls_error = 0, tls_flags = 0;
         esp_http_client_get_and_clear_last_tls_error(client, &tls_error, &tls_flags);
+        printf("NIM_DIAG transport=%s esp=%d tls=%d verify=%d\n", stage, error, tls_error, tls_flags);
         if (tls_flags || tls_error == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
             result = AI_TLS;
         }
         goto done;
     }
+    stage = "https-write";
     size_t sent = 0;
     while (sent < size && remaining(client, deadline)) {
         int bytes = esp_http_client_write(client, body + sent, (int)(size - sent));
@@ -235,11 +248,13 @@ static ai_result_t https_exchange(const ai_config_t *config, const char *body,
     if (sent != size || !remaining(client, deadline)) {
         goto done;
     }
+    stage = "https-headers";
     int64_t expected = esp_http_client_fetch_headers(client);
     if (expected < 0 || esp_timer_get_time() >= deadline) {
         goto done;
     }
     reply->status = esp_http_client_get_status_code(client);
+    printf("NIM_DIAG http=%u\n", reply->status);
     if (reply->status != 200) {
         result = AI_OK;
         goto done;
@@ -248,6 +263,7 @@ static ai_result_t https_exchange(const ai_config_t *config, const char *body,
         result = AI_BAD_RESPONSE;
         goto done;
     }
+    stage = "https-read";
     while (remaining(client, deadline)) {
         size_t room = sizeof(reply->body) - reply->length;
         int bytes = esp_http_client_read(client, reply->body + reply->length,
@@ -270,6 +286,9 @@ static ai_result_t https_exchange(const ai_config_t *config, const char *body,
     }
 
 done:
+    if (result == AI_NETWORK && error == ESP_OK) {
+        printf("NIM_DIAG transport=%s\n", stage);
+    }
     esp_http_client_cleanup(client);
     return result;
 }
@@ -289,6 +308,7 @@ static ai_result_t wifi_transport(const ai_config_t *config, const char *body,
     }
 
     EventGroupHandle_t events = xEventGroupCreate();
+    wifi_probe_t probe = {.events = events};
     esp_netif_t *netif = events ? esp_netif_create_default_wifi_sta() : NULL;
     esp_event_handler_instance_t ip_hook = NULL, wifi_hook = NULL;
     wifi_init_config_t defaults = WIFI_INIT_CONFIG_DEFAULT();
@@ -296,14 +316,18 @@ static ai_result_t wifi_transport(const ai_config_t *config, const char *body,
     bool initialized = false, started = false;
     ai_result_t result = AI_NETWORK;
     esp_log_level_set("wifi", ESP_LOG_WARN);
-    if (!netif || esp_wifi_init(&defaults) != ESP_OK) {
+    error = netif ? esp_wifi_init(&defaults) : ESP_ERR_NO_MEM;
+    if (error != ESP_OK) {
         goto done;
     }
     initialized = true;
-    if (esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi,
-                                            events, &ip_hook) != ESP_OK ||
-        esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_wifi,
-                                            events, &wifi_hook) != ESP_OK) {
+    error = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi,
+                                                &probe, &ip_hook);
+    if (error == ESP_OK) {
+        error = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_wifi,
+                                                    &probe, &wifi_hook);
+    }
+    if (error != ESP_OK) {
         goto done;
     }
     wifi_config_t sta = {0};
@@ -318,17 +342,31 @@ static ai_result_t wifi_transport(const ai_config_t *config, const char *body,
         error = esp_wifi_set_config(WIFI_IF_STA, &sta);
     }
     wipe(&sta, sizeof(sta));
-    if (error != ESP_OK || esp_wifi_start() != ESP_OK) {
+    if (error == ESP_OK) {
+        error = esp_wifi_start();
+    }
+    if (error != ESP_OK) {
         goto done;
     }
     started = true;
-    if (esp_wifi_connect() == ESP_OK &&
-        (xEventGroupWaitBits(events, NIM_GOT_IP | NIM_DISCONNECTED, pdTRUE, pdFALSE,
-                             pdMS_TO_TICKS(NIM_CONNECT_MS)) & NIM_GOT_IP)) {
-        result = https_exchange(config, body, size, reply);
+    error = esp_wifi_connect();
+    if (error == ESP_OK) {
+        EventBits_t bits = xEventGroupWaitBits(events, NIM_GOT_IP | NIM_DISCONNECTED, pdTRUE, pdFALSE,
+                                               pdMS_TO_TICKS(NIM_CONNECT_MS));
+        if (bits & NIM_GOT_IP) {
+            puts("NIM_DIAG wifi=connected");
+            result = https_exchange(config, body, size, reply);
+        } else if (bits & NIM_DISCONNECTED) {
+            printf("NIM_DIAG wifi=disconnected reason=%u\n", atomic_load(&probe.disconnect_reason));
+        } else {
+            puts("NIM_DIAG wifi=timeout");
+        }
     }
 
 done:
+    if (error != ESP_OK) {
+        printf("NIM_DIAG wifi=driver esp=%d\n", error);
+    }
     if (started) {
         esp_wifi_disconnect();
         esp_wifi_stop();
