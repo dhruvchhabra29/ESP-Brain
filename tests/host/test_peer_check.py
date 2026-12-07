@@ -35,6 +35,18 @@ class PeerCheckTest(unittest.TestCase):
             check(link, {"project": "fixture", "topic": "storage", "source": "a" * 32}, 30)
         link.request.assert_called_once()
 
+    def test_restore_only_does_not_wait_for_owner(self):
+        source = "a" * 32
+        checkpoint = json.dumps({"sources": [{"id": source}]}).encode()
+        link = Mock()
+        link.request.side_effect = [BrainLinkError(403), checkpoint, checkpoint]
+        settings = {"project": "fixture", "topic": "storage", "source": source,
+                    "checkpoint": "b" * 32, "checkpoint_hash": hashlib.sha256(checkpoint).hexdigest()}
+        with patch("clients.peer_check.time.sleep") as sleep, patch("builtins.print"):
+            check(link, settings, 30, restore_only=True)
+        sleep.assert_not_called()
+        self.assertEqual(link.request.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

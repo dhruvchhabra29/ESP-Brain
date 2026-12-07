@@ -53,8 +53,11 @@ synthetic identities and must be discarded after each test.
   post-reboot provider-free context retrieval for the original and derived
   records. A revoked synthetic credential was denied.
 - Power off the original computer and verify a second authorized client can
-  compile and restore context. Revoke its grant, prove the denial, then repeat
-  through the intended private VPN gateway from a separate network.
+  compile and restore context with `peer_check.py --restore-only`. Keep the
+  ESP32 powered throughout the handoff. A power cycle clears the current
+  UART-provisioned hotspot. Revoke the test grant after the restore and verify
+  the denial. Repeat through the intended private VPN gateway from a separate
+  network.
 - Restore a verified encrypted snapshot on independent media and boot from it.
   Verify the mounted vault encryption and credential lifecycle before storing
   private data. Certificate trust, revocation, failed I/O and enforced scope
