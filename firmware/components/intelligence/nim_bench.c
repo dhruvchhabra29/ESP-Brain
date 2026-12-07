@@ -42,6 +42,7 @@
 #define NIM_HTTP_MS 8000
 #define NIM_GOT_IP BIT0
 #define NIM_DISCONNECTED BIT1
+#define NIM_SCAN_LIMIT 24
 
 static char frame[NIM_PROVISION_LIMIT + 1];
 static atomic_bool busy;
@@ -57,6 +58,7 @@ typedef struct {
     const char *ssid;
     const char *password;
     const char *job_binding;
+    bool scan;
 } bench_network_t;
 
 typedef struct {
@@ -293,6 +295,47 @@ done:
     return result;
 }
 
+static esp_err_t scan_networks(void)
+{
+    const wifi_scan_config_t config = {
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE, .scan_time.active = {.min = 75, .max = 150},
+    };
+    esp_err_t error = esp_wifi_scan_start(&config, true);
+    if (error != ESP_OK) {
+        return error;
+    }
+    wifi_ap_record_t *records = calloc(NIM_SCAN_LIMIT, sizeof(*records));
+    if (!records) {
+        esp_wifi_clear_ap_list();
+        return ESP_ERR_NO_MEM;
+    }
+    uint16_t count = NIM_SCAN_LIMIT;
+    error = esp_wifi_scan_get_ap_records(&count, records);
+    if (error != ESP_OK) {
+        esp_wifi_clear_ap_list();
+        free(records);
+        return error;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        size_t length = strnlen((const char *)records[i].ssid, 32);
+        if (!length) {
+            continue;
+        }
+        // Hex framing prevents control characters in network names from reaching UART or the terminal.
+        char encoded[65];
+        static const char hex[] = "0123456789abcdef";
+        for (size_t j = 0; j < length; ++j) {
+            encoded[j * 2] = hex[records[i].ssid[j] >> 4];
+            encoded[j * 2 + 1] = hex[records[i].ssid[j] & 15];
+        }
+        encoded[length * 2] = 0;
+        printf("NIM_AP ssid=%s rssi=%d channel=%u auth=%u\n", encoded,
+               records[i].rssi, records[i].primary, (unsigned)records[i].authmode);
+    }
+    free(records);
+    return ESP_OK;
+}
+
 static ai_result_t wifi_transport(const ai_config_t *config, const char *body,
                                    size_t size, ai_reply_t *reply, void *context)
 {
@@ -331,14 +374,14 @@ static ai_result_t wifi_transport(const ai_config_t *config, const char *body,
         goto done;
     }
     wifi_config_t sta = {0};
-    memcpy(sta.sta.ssid, network->ssid, strlen(network->ssid));
-    memcpy(sta.sta.password, network->password, strlen(network->password));
-    sta.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     error = esp_wifi_set_storage(WIFI_STORAGE_RAM);
     if (error == ESP_OK) {
         error = esp_wifi_set_mode(WIFI_MODE_STA);
     }
-    if (error == ESP_OK) {
+    if (error == ESP_OK && !network->scan) {
+        memcpy(sta.sta.ssid, network->ssid, strlen(network->ssid));
+        memcpy(sta.sta.password, network->password, strlen(network->password));
+        sta.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
         error = esp_wifi_set_config(WIFI_IF_STA, &sta);
     }
     wipe(&sta, sizeof(sta));
@@ -349,13 +392,18 @@ static ai_result_t wifi_transport(const ai_config_t *config, const char *body,
         goto done;
     }
     started = true;
+    if (network->scan) {
+        error = scan_networks();
+        result = error == ESP_OK ? AI_OK : AI_NETWORK;
+        goto done;
+    }
     error = esp_wifi_connect();
     if (error == ESP_OK) {
         EventBits_t bits = xEventGroupWaitBits(events, NIM_GOT_IP | NIM_DISCONNECTED, pdTRUE, pdFALSE,
                                                pdMS_TO_TICKS(NIM_CONNECT_MS));
         if (bits & NIM_GOT_IP) {
             puts("NIM_DIAG wifi=connected");
-            result = https_exchange(config, body, size, reply);
+            result = config ? https_exchange(config, body, size, reply) : AI_OK;
         } else if (bits & NIM_DISCONNECTED) {
             printf("NIM_DIAG wifi=disconnected reason=%u\n", atomic_load(&probe.disconnect_reason));
         } else {
@@ -386,7 +434,9 @@ done:
     if (events) {
         vEventGroupDelete(events);
     }
-    reply->elapsed_seconds = (unsigned)((esp_timer_get_time() - started_at + 999999) / 1000000);
+    if (reply) {
+        reply->elapsed_seconds = (unsigned)((esp_timer_get_time() - started_at + 999999) / 1000000);
+    }
     return result;
 }
 
@@ -480,7 +530,16 @@ static void live_probe(size_t size)
     bool wifi = network.ssid && strlen(network.ssid) > 0 &&
         strlen(network.ssid) <= 32 && network.password && strlen(network.password) >= 8 &&
         strlen(network.password) <= 63;
-    if (ai_config_valid(&config) && (mocked ? source != NULL : wifi) && cJSON_IsNumber(epoch) &&
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "wifi_scan"))) {
+        if (!network.ssid && !network.password && !config.key && !source && !hash) {
+            network.scan = true;
+            result = wifi_transport(NULL, NULL, 0, NULL, &network);
+        }
+    } else if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "wifi_only"))) {
+        if (wifi && !config.key && !source && !hash) {
+            result = wifi_transport(NULL, NULL, 0, NULL, &network);
+        }
+    } else if (ai_config_valid(&config) && (mocked ? source != NULL : wifi) && cJSON_IsNumber(epoch) &&
         epoch->valuedouble >= 1735689600.0 && epoch->valuedouble <= 4102444799.0 &&
         (double)(uint64_t)epoch->valuedouble == epoch->valuedouble) {
         const struct timeval clock = {.tv_sec = (time_t)epoch->valuedouble};

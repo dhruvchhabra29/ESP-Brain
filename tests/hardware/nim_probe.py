@@ -4,6 +4,7 @@ import argparse
 import getpass
 import json
 import re
+import sys
 import time
 import warnings
 
@@ -16,9 +17,13 @@ STATUS = rb"NIM result=([a-z-]+) phase=[0-9]+ attempts=[0-9]+ requests=[0-9]+ re
 HEAP = rb"NIM_HEAP minimum_internal=[0-9]+ free_internal=[0-9]+ elapsed_ms=[0-9]+"
 DIAGNOSTIC = (rb"NIM_DIAG (?:wifi=(?:connected|timeout|disconnected reason=[0-9]+|driver esp=[0-9]+)"
               rb"|http=[0-9]+|transport=https-(?:open|write|headers|read)(?: esp=-?[0-9]+ tls=-?[0-9]+ verify=-?[0-9]+)?)")
+ACCESS_POINT = rb"NIM_AP ssid=((?:[0-9a-f]{2}){1,32}) rssi=(-?[0-9]+) channel=([0-9]+) auth=([0-9]+)"
+WIFI_SECURITY = {0: "Open", 1: "WEP", 2: "WPA", 3: "WPA2", 4: "WPA/WPA2", 5: "Enterprise",
+                 6: "WPA3", 7: "WPA2/WPA3", 8: "WAPI", 9: "OWE", 10: "WPA3 Enterprise"}
+PERSONAL_WIFI = {3, 4, 6, 7, 11, 12}
 
 
-def receive(port, pattern, timeout=15):
+def receive(port, pattern, timeout=15, access_points=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         line = port.read_until(b"\n", size=512).strip()
@@ -27,6 +32,14 @@ def receive(port, pattern, timeout=15):
             return match
         if re.fullmatch(DIAGNOSTIC, line):
             print(line.decode("ascii"), flush=True)
+        if access_points is not None:
+            ap = re.fullmatch(ACCESS_POINT, line)
+            if ap:
+                try:
+                    ssid = bytes.fromhex(ap[1].decode("ascii")).decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                access_points.append((ssid, int(ap[2]), int(ap[3]), int(ap[4])))
         if line.startswith(b"ERR "):
             raise RuntimeError("The device rejected the probe command")
     raise TimeoutError("The ESP32 did not finish the NIM probe in time")
@@ -63,17 +76,25 @@ def mock(port):
 
 
 def read_credentials():
+    return read_wifi() | {"key": read_key()}
+
+
+def private_prompt(prompt):
     # Abort on hosts without a terminal that can turn input echo off.
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
-        return {
-            "ssid": getpass.getpass("Wi-Fi SSID: "),
-            "wifi_password": getpass.getpass("Wi-Fi password: "),
-            "key": getpass.getpass("Provider API key: "),
-        }
+        return getpass.getpass(prompt)
 
 
-def request_live(port, provisioning):
+def read_wifi():
+    return {"ssid": private_prompt("Wi-Fi SSID: "), "wifi_password": private_prompt("Wi-Fi password: ")}
+
+
+def read_key():
+    return private_prompt("Provider API key: ")
+
+
+def request_live(port, provisioning, access_points=None):
     provisioning["utc"] = int(time.time())
     frame = bytearray(json.dumps(provisioning, separators=(",", ":")), "ascii")
     try:
@@ -81,10 +102,42 @@ def request_live(port, provisioning):
         submit(port, frame)
     finally:
         frame[:] = bytes(len(frame))
-    status = receive(port, STATUS, timeout=35)
+    status = receive(port, STATUS, timeout=35, access_points=access_points)
     print(status[0].decode("ascii"), flush=True)
     print(receive(port, HEAP)[0].decode("ascii"), flush=True)
     return status[1]
+
+
+def scan_wifi(port):
+    found = []
+    if request_live(port, {"wifi_scan": True}, access_points=found) != b"ok":
+        raise RuntimeError("The ESP32 Wi-Fi scan failed")
+    # The driver returns strongest first. Group repeated broadcasts for the same name and security.
+    unique = {}
+    for ssid, rssi, channel, auth in found:
+        unique.setdefault((ssid, auth), (ssid, rssi, channel, auth))
+    return list(unique.values())
+
+
+def pick_wifi(port):
+    access_points = scan_wifi(port)
+    print("\nNetworks found by the ESP32:", file=sys.stderr, flush=True)
+    for i, (ssid, rssi, channel, auth) in enumerate(access_points, 1):
+        label = WIFI_SECURITY.get(auth, f"security {auth}")
+        print(f"  {i:2}. {ssid!r}  ({label}, channel {channel}, {rssi} dBm)", file=sys.stderr)
+    if not access_points:
+        print("  No visible networks found.", file=sys.stderr)
+    while True:
+        selection = input("Choose your network number or press Enter for manual entry: ").strip()
+        if not selection:
+            return read_wifi()
+        if selection.isascii() and selection.isdecimal() and len(selection) <= 2:
+            number = int(selection)
+            if 0 < number <= len(access_points):
+                ssid, _, _, auth = access_points[number - 1]
+                if auth in PERSONAL_WIFI:
+                    return {"ssid": ssid, "wifi_password": private_prompt("Wi-Fi password: ")}
+        print("Choose a WPA2 or WPA3 personal network you have permission to use.", file=sys.stderr)
 
 
 def live(port, args):

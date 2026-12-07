@@ -10,9 +10,26 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hardware"))
 import nim_live_workflow
+import nim_probe
 
 
 class LiveWorkflowTest(unittest.TestCase):
+    def test_board_scan_deduplicates_and_escapes_names(self):
+        def collect(port, configuration, access_points):
+            self.assertEqual(configuration, {"wifi_scan": True})
+            access_points.extend([("my\x1b[2Jwifi", -31, 1, 3), ("my\x1b[2Jwifi", -63, 6, 3), ("open", -69, 11, 0)])
+            return b"ok"
+
+        terminal = io.StringIO()
+        with (patch.object(nim_probe, "request_live", side_effect=collect),
+              patch.object(nim_probe, "private_prompt", return_value="example-passphrase") as prompt,
+              patch("builtins.input", side_effect=["2", "1"]), contextlib.redirect_stderr(terminal)):
+            values = nim_probe.pick_wifi(object())
+        self.assertEqual(values, {"ssid": "my\x1b[2Jwifi", "wifi_password": "example-passphrase"})
+        self.assertEqual(terminal.getvalue().count("my\\x1b[2Jwifi"), 1)
+        self.assertNotIn("\x1b", terminal.getvalue())
+        prompt.assert_called_once_with("Wi-Fi password: ")
+
     def run_fixture(self, outcome, approval):
         source, revision = "a" * 32, "b" * 32
         output = io.StringIO()

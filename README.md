@@ -445,13 +445,16 @@ requires explicit per-report authorization on the physical UART bench.
 
 For a complete live bench check, run
 `python tests/hardware/nim_live_workflow.py --port PORT` from a private
-terminal. It prompts for Wi-Fi and the NIM key, submits one synthetic report,
+terminal. Select from the nearby networks found by the ESP32, then enter that
+network's password. It checks Wi-Fi before asking for the NIM key, submits one synthetic report,
 checks that its exact bytes survive, and displays the proposal for approval.
 On approval it verifies the archived revision and original source after
 reboot. A failed attempt prints the retained report ID and SHA-256 for retry.
 Pass those values to `--resume SOURCE_ID SHA256` after the displayed retry
 time. Network diagnostics show connection stages and numeric status without
 including credentials or provider response bodies.
+Use `--wifi-only` to verify that the ESP32 can join the network and obtain an
+IP address without sending a report or using an inference attempt.
 
 ### M6 knowledge health and cache
 

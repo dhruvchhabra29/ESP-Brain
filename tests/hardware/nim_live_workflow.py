@@ -8,7 +8,7 @@ import secrets
 import serial
 
 from context_checkpoint import response
-from nim_probe import read_credentials, request_live
+from nim_probe import pick_wifi, read_key, request_live
 from usb_persistence import expect, reset, send
 from vault_workflow import line_matching, upload
 
@@ -92,27 +92,38 @@ def workflow(port, credentials, source=None, digest=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True)
+    parser.add_argument("--wifi-only", action="store_true", help="Check Wi-Fi association without using NVIDIA")
     parser.add_argument("--resume", nargs=2, metavar=("SOURCE_ID", "SHA256"),
                         help="Retry the same verified synthetic fixture after the retry time")
     args = parser.parse_args()
     if args.resume and (not re.fullmatch(r"[0-9a-f]{32}", args.resume[0]) or
                         not re.fullmatch(r"[0-9a-f]{64}", args.resume[1])):
         parser.error("--resume requires a valid source ID and SHA-256")
-    credentials = read_credentials()
     port = serial.Serial(baudrate=115200, timeout=0.25, write_timeout=3)
     port.port = args.port
     port.dtr = port.rts = False
-    try:
-        with port:
-            reset(port)
-            expect(port, b"usb_storage: READY")
-            try:
-                return workflow(port, credentials, *(args.resume or ()))
-            finally:
-                send(port, "eject")
-                expect(port, b"EJECTED safe to remove")
-    finally:
-        credentials.clear()
+    with port:
+        reset(port)
+        expect(port, b"usb_storage: READY")
+        try:
+            while True:
+                credentials = pick_wifi(port)
+                print("Checking ESP32 Wi-Fi before requesting the NVIDIA key.", flush=True)
+                try:
+                    if request_live(port, credentials | {"wifi_only": True}) == b"ok":
+                        print("LIVE Wi-Fi preflight passed.", flush=True)
+                        if args.wifi_only:
+                            return 0
+                        credentials["key"] = read_key()
+                        return workflow(port, credentials, *(args.resume or ()))
+                finally:
+                    credentials.clear()
+                print("LIVE Wi-Fi preflight failed. Select a nearby 2.4 GHz WPA2 network.", flush=True)
+                if input("Try another Wi-Fi network? [y/N] ").strip().lower() != "y":
+                    return 1
+        finally:
+            send(port, "eject")
+            expect(port, b"EJECTED safe to remove")
 
 
 if __name__ == "__main__":
