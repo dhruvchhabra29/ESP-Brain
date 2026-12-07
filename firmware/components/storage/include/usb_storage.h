@@ -40,6 +40,7 @@ typedef enum {
     STORAGE_HEALTH,
     STORAGE_CACHE_ADD,
     STORAGE_CLIENT_CACHE,
+    STORAGE_ACCESS,
 } storage_command_t;
 
 esp_err_t usb_storage_start(void);

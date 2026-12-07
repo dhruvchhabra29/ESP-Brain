@@ -7,12 +7,14 @@
 #include "driver/uart.h"
 #include "brain_cache.h"
 #include "brain_health.h"
+#include "brain_link.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nim_bench.h"
 #include "usb_storage.h"
 
 static bool input_desynchronized;
+static char link_frame[LINK_FRAME_LIMIT + 1];
 
 static bool number(const char *text, unsigned long limit, unsigned long *value)
 {
@@ -371,6 +373,33 @@ static void submit_line(char *line)
         result = start_nim_probe(NULL);
     } else if (strncmp(line, "nim-live ", 9) == 0) {
         result = start_nim_probe(line + 9);
+    } else if (strcmp(line, "link-status") == 0) {
+        puts(brain_link_running() ? "LINK active https://192.168.4.1/" : "LINK inactive");
+        return;
+    } else if (strcmp(line, "link-stop") == 0) {
+        result = brain_link_stop();
+        if (result == ESP_OK) {
+            puts("LINK inactive");
+        }
+    } else if (strncmp(line, "link-start ", 11) == 0) {
+        unsigned long size;
+        if (!number(line + 11, LINK_FRAME_LIMIT, &size) || !size) {
+            result = ESP_ERR_INVALID_ARG;
+        } else {
+            bool complete = read_frame(link_frame, size);
+            link_frame[size] = 0;
+            result = complete ? brain_link_start(link_frame, size) : ESP_OK;
+            volatile char *clear = link_frame;
+            for (size_t i = 0; i < size; ++i) {
+                clear[i] = 0;
+            }
+            if (!complete || result == ESP_OK) {
+                if (complete) {
+                    puts("LINK active https://192.168.4.1/");
+                }
+                return;
+            }
+        }
     } else if (strncmp(line, "keeper-status ", 14) == 0) {
         result = usb_storage_submit(STORAGE_KEEPER_STATUS, line + 14, 0);
     } else if (strncmp(line, "keeper-prepare ", 15) == 0) {
@@ -452,7 +481,8 @@ static void submit_line(char *line)
              "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta, "
              "client-grant, client-revoke, client-find, client-read, client-meta, "
              "client-add, client-context, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
-             "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add");
+             "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, "
+             "link-start, link-stop, link-status");
         return;
     }
 
@@ -485,7 +515,8 @@ void app_main(void)
              (used >= 9 && memcmp(line, "wiki-add ", 9) == 0) ||
              (used >= 11 && memcmp(line, "client-add ", 11) == 0) ||
              (used >= 10 && memcmp(line, "cache-add ", 10) == 0) ||
-             (used >= 9 && memcmp(line, "nim-live ", 9) == 0))) {
+             (used >= 9 && memcmp(line, "nim-live ", 9) == 0) ||
+             (used >= 11 && memcmp(line, "link-start ", 11) == 0))) {
             // Consume the LF before switching from the command header to its raw body.
             continue;
         }

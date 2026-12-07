@@ -19,10 +19,12 @@
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "guard_nvs.h"
 #include "led_strip.h"
 #include "sdkconfig.h"
+#include "storage_access.h"
 #include "usb/msc_host_vfs.h"
 #include "usb/usb_host.h"
 #include "vault.h"
@@ -48,6 +50,8 @@ typedef struct {
     storage_scope_t scope;
     guard_client_t client;
     char digest[STORE_HASH_LENGTH + 1];
+    storage_access_t *access;
+    SemaphoreHandle_t completion;
 } request_t;
 
 static const char *const state_names[] = {
@@ -639,8 +643,173 @@ static bool is_client_request(storage_command_t command)
            command == STORAGE_CLIENT_ADD || command == STORAGE_CLIENT_CACHE;
 }
 
+typedef struct {
+    request_t *request;
+    storage_access_t *access;
+    unsigned matches;
+} access_io_t;
+
+static int access_guard(void *context)
+{
+    return request_guard(((access_io_t *)context)->request);
+}
+
+static int access_sink(const void *data, size_t size, void *context)
+{
+    access_io_t *io = context;
+    storage_access_t *access = io->access;
+    int error = access_guard(context);
+    if (error) {
+        return error;
+    }
+    if (size >= access->capacity - access->length) {
+        return ENOBUFS;
+    }
+    memcpy(access->output + access->length, data, size);
+    access->length += size;
+    access->output[access->length] = 0;
+    return 0;
+}
+
+static int access_scope(const store_record_t *record, const unsigned char *metadata,
+                         size_t size, void *context)
+{
+    return select_scope(record, metadata, size, ((access_io_t *)context)->request);
+}
+
+static int access_match(const store_record_t *record, void *context)
+{
+    access_io_t *io = context;
+    char item[160];
+    int size = snprintf(item, sizeof(item), "%s{\"id\":\"%s\",\"sha256\":\"%s\",\"size\":%zu}",
+                        io->matches++ ? "," : "", record->id, record->sha256, record->size);
+    return access_sink(item, (size_t)size, context);
+}
+
+static int access_receipt(access_io_t *io, const store_record_t *record, int replayed)
+{
+    char receipt[192];
+    int size = snprintf(receipt, sizeof(receipt),
+        "{\"id\":\"%s\",\"sha256\":\"%s\",\"size\":%zu,\"replayed\":%s}",
+        record->id, record->sha256, record->size, replayed ? "true" : "false");
+    return access_sink(receipt, (size_t)size, io);
+}
+
+static int storage_exchange(request_t *request)
+{
+    storage_access_t *access = request->access;
+    const storage_scope_t *scope = &access->scope;
+    access_io_t io = {request, access, 0};
+    access->length = 0;
+    if (!clients_ready) {
+        return EAGAIN;
+    }
+    guard_permission_t permission = GUARD_READ;
+    if (access->operation == ACCESS_CONTRIBUTE) {
+        permission = GUARD_CONTRIBUTE;
+    } else if (access->operation == ACCESS_CHECKPOINT) {
+        permission = GUARD_READ | GUARD_CONTRIBUTE;
+    }
+    int result = guard_authorize(&clients, access->client.client, access->client.digest,
+                                 scope->project, permission);
+    if (result) {
+        return result;
+    }
+    if (access->operation == ACCESS_STATUS) {
+        int size = snprintf(access->output, access->capacity, "{\"storage\":\"%s\",\"api\":1}", state_names[state]);
+        if (size < 0 || (size_t)size >= access->capacity) {
+            return ENOBUFS;
+        }
+        access->length = (size_t)size;
+        return 0;
+    }
+    if (state != READY || request->generation != atomic_load(&generation)) {
+        return ENODEV;
+    }
+    result = request_guard(request);
+    if (result) {
+        return result;
+    }
+
+    store_record_t record;
+    int replayed;
+    record_store_t *collection = scope->wiki ? &wiki : &inbox;
+    const char *selector = access->selector;
+    const context_query_t query = {
+        .project = scope->project, .topic = scope->topic[0] ? scope->topic : NULL,
+        .keyword = selector, .budget = scope->budget, .json = scope->json, .history = scope->history,
+        .from_date = scope->from_date[0] ? scope->from_date : NULL,
+        .to_date = scope->to_date[0] ? scope->to_date : NULL,
+    };
+    switch (access->operation) {
+    case ACCESS_STATUS:
+        return 0;
+    case ACCESS_CONTEXT:
+        return context_compile(&inbox, &wiki, &query, access_guard, &io,
+                               access->output, access->capacity, &access->length);
+    case ACCESS_CHECKPOINT: {
+        size_t size;
+        if (!query.topic) {
+            return EINVAL;
+        }
+        result = context_compile(&inbox, &wiki, &query, access_guard, &io,
+                                 context_output, sizeof(context_output), &size);
+        if (!result) {
+            result = context_checkpoint_save(&checkpoints, &query, context_output, size,
+                                              available_bytes, request_guard, request, &record, &replayed);
+        }
+        return result ? result : access_receipt(&io, &record, replayed);
+    }
+    case ACCESS_RESTORE:
+        if (!query.topic) {
+            return EINVAL;
+        }
+        if (!selector) {
+            result = context_checkpoint_latest(&checkpoints, query.project, query.topic,
+                                                request_guard, request, &record);
+            if (result) {
+                return result;
+            }
+            selector = record.id;
+        }
+        return store_read_visible(&checkpoints, selector, 0, access_scope, access_sink, &io);
+    case ACCESS_CONTRIBUTE: {
+        contribution_t report = access->report;
+        report.project_id = scope->project;
+        report.contributor = access->client.client;
+        report.topic = query.topic;
+        source_index.valid = 0;
+        result = contribution_save(&inbox, &report, available_bytes, request_guard, request, &record, &replayed);
+        return result ? result : access_receipt(&io, &record, replayed);
+    }
+    case ACCESS_READ:
+    case ACCESS_META:
+        return store_read_visible(collection, selector, access->operation == ACCESS_META,
+                                  access_scope, access_sink, &io);
+    case ACCESS_CACHE:
+        return cache_ready ? brain_cache_read(&cache, &wiki, &inbox, selector, scope->project,
+                                              access_sink, &io) : EAGAIN;
+    case ACCESS_SEARCH: {
+        static const char prefix[] = "{\"results\":[";
+        static const char suffix[] = "],\"max_matches\":8,\"scan_limit\":32}";
+        result = access_sink(prefix, sizeof(prefix) - 1, &io);
+        if (!result) {
+            result = store_find_visible(collection, selector, access_scope, access_match,
+                                        access_guard, &io);
+        }
+        return result ? result : access_sink(suffix, sizeof(suffix) - 1, &io);
+    }
+    }
+    return EINVAL;
+}
+
 static void run_request(request_t *request)
 {
+    if (request->command == STORAGE_ACCESS) {
+        request->access->result = storage_exchange(request);
+        xSemaphoreGive(request->completion);
+        return;
+    }
     if (request->command == STORAGE_STATUS) {
         printf("STATE %s\n", state_names[state]);
         return;
@@ -856,6 +1025,7 @@ static void run_request(request_t *request)
     case STORAGE_CLIENT_GRANT:
     case STORAGE_CLIENT_REVOKE:
     case STORAGE_STATUS:
+    case STORAGE_ACCESS:
         break;
     }
 
@@ -880,11 +1050,10 @@ static void storage_worker(void *arg)
 {
     (void)arg;
     for (;;) {
-        if (atomic_load(&event_overflow)) {
+        if (atomic_load(&event_overflow) && state != ERROR) {
             release_device();
             transition(ERROR);
             ESP_LOGE(TAG, "USB event processing lost; reboot required");
-            vTaskDelete(NULL);
         }
         msc_host_event_t event;
         while (xQueueReceive(usb_events, &event, 0) == pdTRUE) {
@@ -966,6 +1135,28 @@ static esp_err_t enqueue(request_t *request)
     }
     request->expires = esp_timer_get_time() + COMMAND_EXPIRY_US;
     return xQueueSend(requests, request, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+int usb_storage_access(storage_access_t *access)
+{
+    if (!requests || !access || !access->output || !access->capacity) {
+        return EINVAL;
+    }
+    SemaphoreHandle_t completion = xSemaphoreCreateBinary();
+    if (!completion) {
+        return ENOMEM;
+    }
+    request_t request = {
+        .command = STORAGE_ACCESS, .generation = atomic_load(&generation),
+        .access = access, .completion = completion, .scope = access->scope,
+    };
+    int error = EAGAIN;
+    if (enqueue(&request) == ESP_OK) {
+        xSemaphoreTake(completion, portMAX_DELAY);
+        error = access->result;
+    }
+    vSemaphoreDelete(completion);
+    return error;
 }
 
 esp_err_t usb_storage_submit_scoped(storage_command_t command, const char *value, unsigned offset,

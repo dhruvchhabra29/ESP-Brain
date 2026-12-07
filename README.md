@@ -93,7 +93,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M4 NVIDIA NIM integration | Verified HTTPS adapter implemented, with mock-verified schema, quotas and recovery. Live provider verification pending. |
 | M5 Autonomous BrainKeeper | Offline queue, reviewed evidence drafts, idempotent publication and archive receipts. Live semantic maintenance pending. |
 | M6 Knowledge health and intelligence cache | Deterministic paged lint, evidence-date ranking and a scoped revision-bound cache |
-| M7 Dashboard, independent access and recovery | Planned |
+| M7 Dashboard, independent access and recovery | On-device HTTPS hotspot and dashboard, with encrypted host snapshots. Remote and at-rest deployment gates remain. |
 | M8 Automatic collection and cross-AI integration | Planned |
 | M9 Advanced retrieval | Planned |
 | M10 Hardware validation and release | Planned |
@@ -446,6 +446,45 @@ generation date. `client-read CLIENT TOKEN cache PROJECT ID` returns the package
 only while the client has read access and the cited revision is current and
 verifiable. Each cache entry cites one wiki revision and its linked raw source.
 The cache remains usable offline. Answers are supplied by the owner in this bench.
+
+### M7 local dashboard and recovery
+
+The dashboard is served directly by the ESP32 over a WPA2 hotspot. It has
+no external assets. Start the hotspot on the physical UART with a dedicated
+server certificate for `192.168.4.1` and a private key kept outside Git. Use
+an EC key to fit the 4096-byte provisioning frame. Use a trusted owner-issued
+certificate and verify its hostname or IP. The hotspot stops on reset or
+with `--stop`. It and the M4 Wi-Fi probe share the radio. [ESP-IDF HTTPS server](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/protocols/esp_https_server.html)
+
+```bash
+python -m pip install -r clients/requirements.txt
+python clients/hotspot.py --port PORT --certificate /path/to/device.pem --key /path/to/device.key
+```
+
+Connect a separate client to the hotspot and open `https://192.168.4.1/` after
+trusting the intended certificate or issuing CA. Use a scoped client grant
+created over UART. The `/v1/` API accepts small JSON POSTs and validates each
+client with `X-Brain-Client` and `Authorization: Bearer TOKEN`. Protected
+operations share the USB writer and check project scope before opening data.
+The hotspot has no WAN forwarding. A trusted VPN gateway with a route to
+the device and end-to-end certificate validation is a deployment requirement
+for remote use. CGNAT, internet outages and power outages can affect reachability.
+Keep the device API off public port forwarding.
+
+With the drive safely ejected from ESP Brain and mounted on a trusted computer,
+run the snapshot tool against its `esp-brain` directory. The tool verifies
+record manifests before encrypting the snapshot with AES-GCM and a separate
+scrypt-derived recovery key. Restore to a new `esp-brain` directory on another
+volume. It checks all files before publishing the restored directory.
+Snapshots cover committed removable-storage records. Recreate client grants
+and provisioning on the replacement device. The mounted FAT32 vault remains
+plaintext. Use synthetic data until encrypted removable storage and the
+deployment acceptance tests are complete. [Authenticated encryption](https://cryptography.io/en/latest/hazmat/primitives/aead/) · [Scrypt](https://cryptography.io/en/latest/hazmat/primitives/key-derivation-functions/#scrypt)
+
+```bash
+python clients/snapshot.py create /mount/esp-brain /safe/location/vault.snapshot
+python clients/snapshot.py restore /safe/location/vault.snapshot /new/mount/esp-brain
+```
 
 ## Contributing
 
