@@ -7,6 +7,7 @@
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nim_bench.h"
 #include "usb_storage.h"
 
 static bool input_desynchronized;
@@ -48,6 +49,46 @@ static void report_submit_error(esp_err_t result)
     } else if (result != ESP_OK) {
         puts("ERR 503 storage unavailable");
     }
+}
+
+static bool read_frame(void *data, size_t size)
+{
+    printf("BODY %zu\n", size);
+    fflush(stdout);
+    int64_t deadline = esp_timer_get_time() + 10 * 1000 * 1000LL;
+    unsigned char *bytes = data;
+    size_t used = 0;
+    while (used < size && esp_timer_get_time() < deadline) {
+        size_t left = size - used;
+        int count = uart_read_bytes(UART_NUM_0, bytes + used, left > 256 ? 256 : left,
+                                    pdMS_TO_TICKS(100));
+        if (count > 0) {
+            used += (size_t)count;
+        }
+    }
+    if (used != size) {
+        input_desynchronized = true;
+        puts("ERR 408 incomplete body; reset serial session");
+        return false;
+    }
+    return true;
+}
+
+static esp_err_t start_nim_probe(const char *size_text)
+{
+    unsigned long size = 0;
+    if (size_text && (!number(size_text, NIM_PROVISION_LIMIT, &size) || !size)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    char *frame = nim_bench_reserve();
+    if (!frame) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (size && !read_frame(frame, size)) {
+        nim_bench_cancel();
+        return ESP_OK;
+    }
+    return nim_bench_start(size, size_text != NULL);
 }
 
 static esp_err_t upload_report(char *line)
@@ -103,22 +144,8 @@ static esp_err_t upload_report(char *line)
     }
 
     frame->size = size;
-    printf("BODY %zu\n", frame->size);
-    fflush(stdout);
-    int64_t deadline = esp_timer_get_time() + 10 * 1000 * 1000LL;
-    size_t used = 0;
-    while (used < size && esp_timer_get_time() < deadline) {
-        size_t remaining = size - used;
-        int count = uart_read_bytes(UART_NUM_0, frame->body + used,
-                                   remaining > 256 ? 256 : remaining, pdMS_TO_TICKS(100));
-        if (count > 0) {
-            used += (size_t)count;
-        }
-    }
-    if (used != size) {
+    if (!read_frame(frame->body, size)) {
         usb_storage_cancel_upload();
-        input_desynchronized = true;
-        puts("ERR 408 incomplete body; reset serial session");
         return ESP_OK;
     }
     storage_command_t operation = wiki ? STORAGE_WIKI_ADD :
@@ -278,7 +305,14 @@ static esp_err_t submit_client(char *line)
 static void submit_line(char *line)
 {
     esp_err_t result;
-    if (strcmp(line, "status") == 0) {
+    if (strcmp(line, "nim-status") == 0) {
+        nim_bench_status();
+        return;
+    } else if (strcmp(line, "nim-mock") == 0) {
+        result = start_nim_probe(NULL);
+    } else if (strncmp(line, "nim-live ", 9) == 0) {
+        result = start_nim_probe(line + 9);
+    } else if (strcmp(line, "status") == 0) {
         result = usb_storage_submit(STORAGE_STATUS, NULL, 0);
     } else if (strncmp(line, "client-grant ", 13) == 0 || strncmp(line, "client-revoke ", 14) == 0 ||
                strncmp(line, "client-read ", 12) == 0 || strncmp(line, "client-meta ", 12) == 0 ||
@@ -339,7 +373,7 @@ static void submit_line(char *line)
              "inbox-demo, inbox-add, inbox-read, inbox-meta, inbox-find, inbox-duplicate, "
              "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta, "
              "client-grant, client-revoke, client-find, client-read, client-meta, "
-             "client-add, client-context, client-checkpoint, client-restore");
+             "client-add, client-context, client-checkpoint, client-restore, nim-status, nim-mock, nim-live");
         return;
     }
 
@@ -370,7 +404,8 @@ void app_main(void)
         if (byte == '\r' && !overflow &&
             ((used >= 10 && memcmp(line, "inbox-add ", 10) == 0) ||
              (used >= 9 && memcmp(line, "wiki-add ", 9) == 0) ||
-             (used >= 11 && memcmp(line, "client-add ", 11) == 0))) {
+             (used >= 11 && memcmp(line, "client-add ", 11) == 0) ||
+             (used >= 9 && memcmp(line, "nim-live ", 9) == 0))) {
             // Consume the LF before switching from the command header to its raw body.
             continue;
         }

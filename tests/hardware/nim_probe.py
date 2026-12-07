@@ -1,0 +1,108 @@
+"""Verify the M4 mock on the UART bench or explicitly send the synthetic HTTPS probe."""
+
+import argparse
+import getpass
+import json
+import re
+import time
+import warnings
+
+import serial
+
+from usb_persistence import expect, reset, send
+
+
+STATUS = rb"NIM result=([a-z-]+) phase=[0-9]+ attempts=[0-9]+ requests=[0-9]+ reserved=[0-9]+ reported=[0-9]+ retry_at=[0-9]+"
+HEAP = rb"NIM_HEAP minimum_internal=[0-9]+ free_internal=[0-9]+ elapsed_ms=[0-9]+"
+
+
+def receive(port, pattern, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        line = port.read_until(b"\n", size=512).strip()
+        match = re.fullmatch(pattern, line)
+        if match:
+            return match
+        if line.startswith(b"ERR "):
+            raise RuntimeError("The device rejected the probe command")
+    raise TimeoutError("The ESP32 did not finish the NIM probe in time")
+
+
+def submit(port, frame):
+    if len(frame) > 1024:
+        raise ValueError("The provisioning data exceeds the 1024-byte serial limit")
+    send(port, f"nim-live {len(frame)}")
+    expect(port, f"BODY {len(frame)}".encode())
+    port.write(frame)
+
+
+def mock(port):
+    reset(port)
+    expect(port, b"usb_storage: READY")
+    send(port, "nim-status")
+    before = receive(port, STATUS)[0]
+    send(port, "nim-mock")
+    expect(port, b"NIM_MOCK passed")
+    metrics = receive(port, HEAP)[0]
+    # Invalid provisioning must never touch persistent counters or start Wi-Fi.
+    submit(port, b'{"endpoint":"http://example.invalid/v1/chat/completions"}')
+    if receive(port, STATUS)[1] != b"config":
+        raise RuntimeError("Invalid provisioning was not rejected")
+    receive(port, HEAP)
+    send(port, "nim-status")
+    if receive(port, STATUS)[0] != before:
+        raise RuntimeError("The mock or rejected provisioning changed the live probe state")
+    send(port, "eject")
+    expect(port, b"EJECTED safe to remove")
+    print("M4 hardware mock passed. Invalid configuration rejected and persistent counters unchanged.")
+    print(metrics.decode("ascii"))
+
+
+def live(port, args):
+    # Abort on hosts without a terminal that can turn input echo off.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        provisioning = {
+            "ssid": getpass.getpass("Wi-Fi SSID: "),
+            "wifi_password": getpass.getpass("Wi-Fi password: "),
+            "key": getpass.getpass("Provider API key: "),
+        }
+    options = ("endpoint", "model", "input_limit", "output_limit", "daily_requests", "daily_tokens")
+    provisioning.update((name, getattr(args, name)) for name in options if getattr(args, name) is not None)
+    provisioning["disable_thinking"] = args.disable_thinking or not (args.model or args.endpoint)
+    provisioning["utc"] = int(time.time())
+    frame = bytearray(json.dumps(provisioning, separators=(",", ":")), "ascii")
+    provisioning.clear()
+    try:
+        port.reset_input_buffer()
+        submit(port, frame)
+    finally:
+        frame[:] = bytes(len(frame))
+    status = receive(port, STATUS, timeout=35)
+    print(status[0].decode("ascii"))
+    print(receive(port, HEAP)[0].decode("ascii"))
+    return 0 if status[1] == b"ok" else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", required=True)
+    parser.add_argument("--live", action="store_true", help="Authorize one synthetic probe to the selected provider")
+    parser.add_argument("--endpoint", help="HTTPS chat-completions URL")
+    parser.add_argument("--model", help="Model ID for the selected endpoint")
+    parser.add_argument("--disable-thinking", action="store_true", help="Send Nemotron's thinking override to a compatible endpoint")
+    for name in ("input-limit", "output-limit", "daily-requests", "daily-tokens"):
+        parser.add_argument(f"--{name}", type=int)
+    args = parser.parse_args()
+    port = serial.Serial(baudrate=115200, timeout=0.25, write_timeout=3)
+    port.port = args.port
+    port.dtr = port.rts = False
+    with port:
+        if args.live:
+            return live(port, args)
+        mock(port)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

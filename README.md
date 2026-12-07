@@ -12,8 +12,9 @@ enforce access, and retrieve context while the original computer is off.
 > The UART bench supports checksummed FAT32 records, structured report intake,
 > a source-linked wiki, project/topic search, duplicate detection, and software
 > mount/eject. M3 adds scoped client access, budgeted context compilation,
-> and persistent checkpoint restore. Use synthetic data on a spare,
-> backed-up drive. Networking and AI integration remain planned.
+> and persistent checkpoint restore. M4 adds the optional NVIDIA NIM adapter
+> and a synthetic inference bench. Authenticated live inference remains to
+> be verified. Use synthetic data on a spare, backed-up drive.
 
 ## Architecture
 
@@ -89,7 +90,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M1 Reliable persistent storage | FAT32 synthetic save, replay, reboot readback, independent checksum, safe eject, reconnect and export verified. Physical low space, sudden removal, and RGB color verification remain open. |
 | M2 Knowledge vault and offline engine | Structured inbox, filtered offline search, rebuildable source index, and immutable wiki history |
 | M3 Context compiler and memory firewall | Project-scoped access, budgeted context, and offline checkpoint restore |
-| M4 NVIDIA NIM integration | Planned |
+| M4 NVIDIA NIM integration | Verified HTTPS adapter implemented, with mock-verified schema, quotas and recovery. Live provider verification pending. |
 | M5 Autonomous BrainKeeper | Planned |
 | M6 Knowledge health and intelligence cache | Planned |
 | M7 Dashboard, independent access and recovery | Planned |
@@ -117,13 +118,21 @@ idf.py -C firmware set-target esp32s3
 idf.py -C firmware build
 ```
 
+M4 uses ESP-IDF's 1500 KiB factory app partition to fit Wi-Fi and TLS. The
+factory app, NVS and PHY offsets are unchanged from M3. For an existing
+generated `sdkconfig`, select **Single factory app (large)** under
+**Partition Table** in `idf.py -C firmware menuconfig` before rebuilding.
+Enable **mbedTLS certificate expiry check** under **Component config → mbedTLS**.
+Flash the bootloader, partition table and app together to upgrade from M3.
+
 The [Firmware workflow](.github/workflows/firmware.yml) builds the target with
-Espressif's versioned container and runs the record store's host tests. On macOS,
-use the Xcode Command Line Tools. On Linux, install a C compiler and OpenSSL
-development headers. From the repository root:
+Espressif's versioned container and runs both host suites. On macOS, use the
+Xcode Command Line Tools. On Linux, install a C compiler and OpenSSL
+development headers. From the repository root in the ESP-IDF shell:
 
 ```bash
 sh tests/host/run.sh
+sh tests/host/run_inference.sh "$IDF_PATH"
 ```
 
 ### Bench storage over UART
@@ -355,6 +364,49 @@ A full checkpoint history blocks new saves while existing revisions and
 Run the [hardware checkpoint test](tests/hardware/context_checkpoint.py)
 with the actual UART port on the spare drive. It verifies scoped context,
 budgets, restart restoration and revocation without network or AI access.
+
+### M4 synthetic inference bench
+
+The default model is `nvidia/nemotron-3-nano-30b-a3b`, using the NVIDIA-hosted
+`https://integrate.api.nvidia.com/v1/chat/completions` endpoint with thinking
+disabled and streaming off. The adapter requests JSON in the prompt and
+locally validates the completion envelope, token usage and versioned proposal.
+It requires one complete choice and source IDs matching the supplied evidence.
+Model availability and service quotas depend on the account.
+[NVIDIA hosted chat-completions reference](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-nano-30b-a3b-infer)
+· [Nemotron model parameters](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-nano-30b-a3b)
+
+Run the [hardware probe](tests/hardware/nim_probe.py) in the ESP-IDF Python
+environment over the separate UART connection. The default command runs the
+same mock cases as the host suite and checks the live counters stay unchanged.
+
+```bash
+python tests/hardware/nim_probe.py --port PORT
+```
+
+Add `--live` to explicitly authorize one synthetic attempt. The script
+privately prompts for a 2.4 GHz WPA2 network and provider key, and supplies UTC
+from the host clock for certificate validation and daily accounting. Enter
+credentials only at the local prompts. The firmware keeps provisioning in
+RAM, stops Wi-Fi after the attempt and prints only status and resource counts.
+The probe sends a built-in fixture and has no vault access. Use `--model` and
+`--endpoint` to select a compatible chat-completions service. TLS verifies the
+server with ESP-IDF's bundled CAs and hostname checks. Redirects are disabled.
+[ESP-IDF HTTPS client reference](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/protocols/esp_http_client.html)
+
+Defaults reserve up to 1,024 input and 384 output tokens per attempt, with five
+attempts and 10,000 reserved tokens per UTC day. The input check uses a byte
+estimate with a chat-template allowance. The provider supplies actual usage
+for accepted replies. JSON payloads are limited to 3 KiB on request and 8 KiB
+on response. Wi-Fi association and HTTP operations have separate timeouts.
+Internal NVS saves attempts, reserved and reported usage, and retry state.
+`nim-status` reports those counters. Transient network failures and rate limits
+allow up to three attempts per probe with backoff. An integer `Retry-After`
+is respected up to one hour. The owner invokes `--live` again after the printed
+`retry_at` UTC epoch to resume a probe. Authentication and certificate failures
+pause the probe. Asynchronous HTTP 202 responses end the probe as unsupported.
+Local reads, search, context and checkpoint restore work with Wi-Fi off.
+Persistent ingestion and reviewed wiki changes are M5 work.
 
 ## Contributing
 

@@ -23,6 +23,8 @@ jobs:
           idf.py --version
           idf.py set-target esp32s3
           idf.py build
+      - name: Test the inference adapter on host
+        run: sh ../tests/host/run_inference.sh /opt/esp/idf
 
   host-tests:
     runs-on: ubuntu-24.04
