@@ -9,11 +9,11 @@ assistant. The appliance is designed to accept reports, maintain knowledge,
 enforce access, and retrieve context while the original computer is off.
 
 > **Current status:** The ESP32 bench has verified persistent FAT32 records,
-> scoped offline context, reviewed knowledge publication with a mock provider,
+> scoped offline context, reviewed knowledge publication with hosted NVIDIA NIM,
 > and certificate-verified HTTPS requests on the device's own network stack.
 > The repository includes a local dashboard, encrypted snapshot tools, REST
-> and MCP clients, and retrieval and release verification harnesses. Authenticated
-> NVIDIA inference, a separate network client, and production storage and
+> and MCP clients, and retrieval and release verification harnesses. A separate
+> network client and production storage and
 > recovery remain deployment checks. Use synthetic data on a spare drive.
 
 ## Architecture
@@ -90,8 +90,8 @@ measured against both a manual USB workflow and a software-only baseline.
 | M1 Reliable persistent storage | FAT32 synthetic save, replay, reboot readback, independent checksum, safe eject, reconnect and export verified. Physical low space, sudden removal, and RGB color verification remain open. |
 | M2 Knowledge vault and offline engine | Structured inbox, filtered offline search, rebuildable source index, and immutable wiki history |
 | M3 Context compiler and memory firewall | Project-scoped access, budgeted context, and offline checkpoint restore |
-| M4 NVIDIA NIM integration | Verified HTTPS adapter implemented, with mock-verified schema, quotas and recovery. Live provider verification pending. |
-| M5 Autonomous BrainKeeper | Offline queue, reviewed evidence and model drafts, idempotent publication and archive receipts. Live hosted verification pending. |
+| M4 NVIDIA NIM integration | Authenticated live Nemotron 3.5 Lightning call verified on ESP32-S3 |
+| M5 Autonomous BrainKeeper | Offline queue and owner-reviewed hosted proposal verified. Automatic semantic scheduling remains open. |
 | M6 Knowledge health and intelligence cache | Deterministic paged lint, evidence-date ranking and a scoped revision-bound cache |
 | M7 Dashboard, independent access and recovery | On-device HTTPS hotspot and dashboard, with encrypted host snapshots. Remote and at-rest deployment gates remain. |
 | M8 Automatic collection and cross-AI integration | Scoped REST client, reviewed reports, durable Git cursor and read-only MCP bridge |
@@ -455,6 +455,12 @@ time. Network diagnostics show connection stages and numeric status without
 including credentials or provider response bodies.
 Use `--wifi-only` to verify that the ESP32 can join the network and obtain an
 IP address without sending a report or using an inference attempt.
+
+The hardware bench received HTTP 200 from hosted Nemotron 3.5 Lightning for
+the synthetic report. The device recorded 265 provider-reported tokens and
+7.35 seconds for Wi-Fi, inference and local handling. The approved wiki
+revision and original report were retrieved by a scoped reader after reboot
+with Wi-Fi off. The same request was denied after revocation.
 
 ### M6 knowledge health and cache
 

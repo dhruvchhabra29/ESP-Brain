@@ -43,6 +43,9 @@ synthetic identities and must be discarded after each test.
 - Run `tests/hardware/nim_live_workflow.py --port PORT` from a private terminal
   to verify NVIDIA authentication, proposal review and reboot readback using
   only synthetic evidence. Test provider outage and queued recovery separately.
+  The ESP32-S3 bench passed one hosted request, reviewed publication and
+  post-reboot provider-free context retrieval for the original and derived
+  records. A revoked synthetic credential was denied.
 - Power off the original computer and verify a second authorized client can
   compile and restore context. Revoke its grant, prove the denial, then repeat
   through the intended private VPN gateway from a separate network.
