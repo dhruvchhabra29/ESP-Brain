@@ -32,7 +32,8 @@ synthetic identities and must be discarded after each test.
 4. Run `hotspot_workflow.py` with the owner UART. Its synthetic certificate
    and grant test TLS and scoped requests on the board's own network stack.
    Run `peer_hotspot.py --port PORT --output NEW_PRIVATE_DIRECTORY` to test a
-   separate client over Wi-Fi. Transfer only the generated zip to that client.
+   separate client over the saved Wi-Fi network. Use the private terminal for
+   first-time passphrase setup and transfer only the generated zip to that client.
    Run its `peer_check.py` after joining the test hotspot. Preserve the sanitized
    `status.jsonl` and discard the temporary client bundle when the test ends.
    A separate Windows device passed scoped HTTPS context, checkpoint restore,

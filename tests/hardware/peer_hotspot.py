@@ -19,7 +19,7 @@ from vault_workflow import line_matching, upload
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from clients.hotspot import connect, start
+from clients.hotspot import connect, hotspot_network, start
 
 
 PEERS = rb"LINK_PEERS stations=([0-9]+) context=([0-9]+) restore=([0-9]+) denied=([0-9]+)"
@@ -91,10 +91,9 @@ def write_bundle(output, ca, config):
     return package
 
 
-def workflow(port, output, timeout):
+def workflow(port, output, timeout, ssid, password):
     summary = output / "status.jsonl"
     run = secrets.token_hex(4)
-    ssid, password = "ESP-Brain-" + run, secrets.token_urlsafe(15)
     project, topic = f"peer-test-{run}", "storage"
     author, reader = f"peer-author-{run}", f"peer-reader-{run}"
     author_token, token = secrets.token_hex(32), secrets.token_hex(32)
@@ -133,7 +132,7 @@ def workflow(port, output, timeout):
             start(port, ssid, password, leaf.read_text(), key.read_text(), peer_audit=True)
             active = True
             record(summary, "ready")
-            print(f"Join this Wi-Fi on your second device\n  Network  {ssid}\n  Password  {password}", flush=True)
+            print(f"Join this Wi-Fi on your second device\n  Network  {ssid}", flush=True)
             print(f"Transfer only this client bundle to that device\n  {package}", flush=True)
             print("Unzip the bundle and run python3 peer_check.py in the extracted folder.", flush=True)
             print(f"Browser alternative: use the independently transferred CA ({ca_name}) to trust {ENDPOINT}.", flush=True)
@@ -164,13 +163,18 @@ def main():
     parser.add_argument("--port", required=True)
     parser.add_argument("--output", required=True, type=Path, help="New private folder for the temporary client bundle")
     parser.add_argument("--timeout", type=int, default=480)
+    parser.add_argument("--ssid", help="Wi-Fi name when creating the shared private hotspot profile")
     args = parser.parse_args()
     if not 30 <= args.timeout <= 1800:
         parser.error("Wait time must be between 30 and 1800 seconds")
     os.umask(0o077)
+    try:
+        ssid, password = hotspot_network(args.ssid)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     args.output.mkdir(mode=0o700)
     with connect(args.port) as port:
-        workflow(port, args.output, args.timeout)
+        workflow(port, args.output, args.timeout, ssid, password)
 
 
 if __name__ == "__main__":

@@ -492,6 +492,14 @@ python -m pip install -r clients/requirements.txt
 python clients/hotspot.py --port PORT --certificate /path/to/device.pem --key /path/to/device.key
 ```
 
+On the owner Mac or Linux computer, the first start prompts privately for
+the WPA2 passphrase and saves an owner-only Wi-Fi profile at
+`~/.config/esp-brain/hotspot.json`. The default Wi-Fi name is `ESP Brain`.
+Use `--ssid` on the first run to keep an existing network name. Both the
+dashboard launcher and the second-device test reuse that name and passphrase.
+The owner computer sends the profile over UART at startup. Keep the profile
+outside Git and transfer only the generated client bundle to the second device.
+
 Connect a separate client to the hotspot and open `https://192.168.4.1/` after
 trusting the intended certificate or issuing CA. Use a scoped client grant
 created over UART. The `/v1/` API accepts small JSON POSTs and validates each
@@ -505,7 +513,7 @@ Keep the device API off public port forwarding.
 To test a second physical device, run
 `python tests/hardware/peer_hotspot.py --port PORT --output /path/to/new/private-folder`
 from a local terminal. The bench creates a synthetic checkpoint, a temporary
-read grant and a one-day test CA. Join the displayed Wi-Fi network on the
+read grant and a one-day test CA. Join your saved Wi-Fi network on the
 second device, transfer the generated client zip privately, unzip it and run
 `python3 peer_check.py` there. It verifies HTTPS and checkpoint bytes using
 the accompanying CA file. ESP32 counters distinguish an external client

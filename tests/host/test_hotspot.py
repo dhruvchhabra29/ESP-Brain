@@ -1,0 +1,46 @@
+"""Exercise private Wi-Fi profile creation and reuse."""
+
+import getpass
+import stat
+import tempfile
+import unittest
+import warnings
+from pathlib import Path
+from unittest.mock import patch
+
+from clients import hotspot
+
+
+class HotspotProfileTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.profile = Path(temporary.name) / "private" / "hotspot.json"
+
+    def test_reuses_selected_network_and_password(self):
+        with patch.object(getpass, "getpass", return_value="test passphrase") as prompt:
+            expected = ("Existing ESP Brain", "test passphrase")
+            self.assertEqual(hotspot.hotspot_network(expected[0], profile=self.profile), expected)
+            self.assertEqual(hotspot.hotspot_network(profile=self.profile), expected)
+            with self.assertRaisesRegex(ValueError, "differs"):
+                hotspot.hotspot_network("Different network", profile=self.profile)
+            prompt.assert_called_once()
+        self.assertEqual(stat.S_IMODE(self.profile.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.profile.parent.stat().st_mode), 0o700)
+
+    def test_rejects_insecure_profile_permissions(self):
+        with patch.object(getpass, "getpass", return_value="test passphrase") as prompt:
+            self.assertEqual(hotspot.hotspot_network(profile=self.profile)[0], "ESP Brain")
+            self.profile.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "owner-only"):
+                hotspot.hotspot_network(profile=self.profile)
+            prompt.assert_called_once()
+
+    def test_requires_private_terminal_and_valid_credentials(self):
+        with patch.object(getpass, "getpass", side_effect=lambda _: warnings.warn("echo", getpass.GetPassWarning)):
+            with self.assertRaisesRegex(ValueError, "private local terminal"):
+                hotspot.hotspot_network(profile=self.profile)
+        with patch.object(getpass, "getpass", return_value="too short"):
+            with self.assertRaisesRegex(ValueError, "12–63"):
+                hotspot.hotspot_network(profile=self.profile)
+        self.assertFalse(self.profile.exists())

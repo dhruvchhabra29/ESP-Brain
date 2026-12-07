@@ -3,10 +3,67 @@
 import argparse
 import getpass
 import json
+import os
+import stat
+import tempfile
 import time
+import warnings
 from pathlib import Path
 
 import serial
+
+
+DEFAULT_SSID = "ESP Brain"
+
+
+def validate_network(ssid, password):
+    if not isinstance(ssid, str) or not ssid.isprintable() or not 1 <= len(ssid.encode()) <= 32:
+        raise ValueError("The hotspot name must be 1–32 printable UTF-8 bytes")
+    if not isinstance(password, str) or not 12 <= len(password) <= 63 or any(
+        not " " <= character <= "~" for character in password
+    ):
+        raise ValueError("Use a Wi-Fi passphrase of 12–63 printable ASCII characters")
+    return ssid, password
+
+
+def hotspot_network(ssid=None, *, profile=None):
+    if profile is None:
+        profile = Path.home() / ".config" / "esp-brain" / "hotspot.json"
+    try:
+        fd = os.open(profile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        name = DEFAULT_SSID if ssid is None else ssid
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                password = getpass.getpass(f"Wi-Fi passphrase for {name!r}: ")
+            except (EOFError, getpass.GetPassWarning):
+                raise ValueError("Set the hotspot passphrase in a private local terminal") from None
+        validate_network(name, password)
+        profile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=profile.parent) as output:
+            json.dump({"ssid": name, "password": password}, output)
+            output.flush()
+            try:
+                os.link(output.name, profile)
+            except FileExistsError:
+                return hotspot_network(ssid, profile=profile)
+        return name, password
+
+    with os.fdopen(fd, encoding="utf-8") as saved:
+        metadata = os.fstat(saved.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+            raise ValueError("The hotspot profile must be an owner-only regular file")
+        try:
+            network = json.load(saved)
+        except ValueError:
+            raise ValueError("The private hotspot profile is invalid") from None
+    if not isinstance(network, dict):
+        raise ValueError("The private hotspot profile is invalid")
+    name, password = validate_network(network.get("ssid"), network.get("password"))
+    if ssid is not None and ssid != name:
+        raise ValueError("The requested Wi-Fi name differs from the saved hotspot profile")
+    return name, password
 
 
 def connect(port):
@@ -49,20 +106,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True)
     parser.add_argument("--stop", action="store_true")
-    parser.add_argument("--ssid", default="ESP Brain")
+    parser.add_argument("--ssid", help=f"Wi-Fi name when creating the private profile (default: {DEFAULT_SSID})")
     parser.add_argument("--certificate", type=Path)
     parser.add_argument("--key", type=Path)
     args = parser.parse_args()
     if not args.stop and not (args.certificate and args.key):
         parser.error("Supply certificate and private-key files for start")
+    if not args.stop:
+        try:
+            ssid, password = hotspot_network(args.ssid)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     with connect(args.port) as connection:
         if args.stop:
             connection.write(b"link-stop\n")
             expect(connection, b"LINK inactive")
             print("Hotspot stopped")
         else:
-            start(connection, args.ssid, getpass.getpass("Hotspot passphrase: "),
-                  args.certificate.read_text(), args.key.read_text())
+            start(connection, ssid, password, args.certificate.read_text(), args.key.read_text())
             print("Hotspot started at https://192.168.4.1/")
 
 
