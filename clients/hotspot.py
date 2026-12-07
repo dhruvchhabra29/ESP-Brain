@@ -1,4 +1,4 @@
-"""Provision the physically connected ESP Brain's RAM-only HTTPS hotspot."""
+"""Provision the physically connected ESP Brain's HTTPS hotspot."""
 
 import argparse
 import getpass
@@ -85,7 +85,7 @@ def expect(connection, marker, timeout=12):
     raise TimeoutError(f"Missing response: {marker.decode('ascii')}")
 
 
-def start(connection, ssid, password, certificate, key, *, peer_audit=False):
+def start(connection, ssid, password, certificate, key, *, peer_audit=False, persist=False):
     frame = bytearray(json.dumps({
         "ssid": ssid, "password": password, "certificate": certificate, "key": key,
         "peer_audit": peer_audit,
@@ -94,10 +94,11 @@ def start(connection, ssid, password, certificate, key, *, peer_audit=False):
         if len(frame) > 4096:
             raise ValueError("Provisioning frame exceeds 4096 bytes. Use a compact EC certificate and key.")
         connection.reset_input_buffer()
-        connection.write(f"link-start {len(frame)}\n".encode())
+        command = "link-store" if persist else "link-start"
+        connection.write(f"{command} {len(frame)}\n".encode())
         expect(connection, f"BODY {len(frame)}".encode())
         connection.write(frame)
-        expect(connection, b"LINK active https://192.168.4.1/")
+        expect(connection, b"LINK profile saved" if persist else b"LINK active https://192.168.4.1/")
     finally:
         frame[:] = bytes(len(frame))
 
@@ -105,14 +106,19 @@ def start(connection, ssid, password, certificate, key, *, peer_audit=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True)
-    parser.add_argument("--stop", action="store_true")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--stop", action="store_true", help="Stop until the next boot or resume")
+    operation.add_argument("--persist", action="store_true", help="Start and save to encrypted device storage")
+    operation.add_argument("--resume", action="store_true", help="Start the saved device profile")
+    operation.add_argument("--forget", action="store_true", help="Remove the saved device profile and stop")
     parser.add_argument("--ssid", help=f"Wi-Fi name when creating the private profile (default: {DEFAULT_SSID})")
     parser.add_argument("--certificate", type=Path)
     parser.add_argument("--key", type=Path)
     args = parser.parse_args()
-    if not args.stop and not (args.certificate and args.key):
+    starting = not (args.stop or args.resume or args.forget)
+    if starting and not (args.certificate and args.key):
         parser.error("Supply certificate and private-key files for start")
-    if not args.stop:
+    if starting:
         try:
             ssid, password = hotspot_network(args.ssid)
         except (OSError, ValueError) as error:
@@ -122,9 +128,20 @@ def main():
             connection.write(b"link-stop\n")
             expect(connection, b"LINK inactive")
             print("Hotspot stopped")
+        elif args.forget:
+            connection.write(b"link-forget\n")
+            expect(connection, b"LINK profile cleared")
+            print("Saved device hotspot profile removed")
+        elif args.resume:
+            connection.write(b"link-resume\n")
+            expect(connection, b"LINK active https://192.168.4.1/")
+            print("Saved hotspot started at https://192.168.4.1/")
         else:
-            start(connection, ssid, password, args.certificate.read_text(), args.key.read_text())
+            start(connection, ssid, password, args.certificate.read_text(), args.key.read_text(),
+                  persist=args.persist)
             print("Hotspot started at https://192.168.4.1/")
+            if args.persist:
+                print("Saved the hotspot profile for automatic startup")
 
 
 if __name__ == "__main__":

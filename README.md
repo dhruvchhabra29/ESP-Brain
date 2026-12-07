@@ -484,8 +484,9 @@ The dashboard is served directly by the ESP32 over a WPA2 hotspot. It has
 no external assets. Start the hotspot on the physical UART with a dedicated
 server certificate for `192.168.4.1` and a private key kept outside Git. Use
 an EC key to fit the 4096-byte provisioning frame. Use a trusted owner-issued
-certificate and verify its hostname or IP. The hotspot stops on reset or
-with `--stop`. It and the M4 Wi-Fi probe share the radio. [ESP-IDF HTTPS server](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/protocols/esp_https_server.html)
+certificate and verify its hostname or IP. A temporary hotspot stops on reset
+or with `--stop`. BrainLink and the M4 Wi-Fi probe share the radio, so stop the
+hotspot before running the probe. [ESP-IDF HTTPS server](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/protocols/esp_https_server.html)
 
 ```bash
 python -m pip install -r clients/requirements.txt
@@ -499,6 +500,19 @@ Use `--ssid` on the first run to keep an existing network name. Both the
 dashboard launcher and the second-device test reuse that name and passphrase.
 The owner computer sends the profile over UART at startup. Keep the profile
 outside Git and transfer only the generated client bundle to the second device.
+
+For standalone startup, add `--persist` to the launcher command. The ESP32
+saves the Wi-Fi name, passphrase and matching HTTPS certificate and key to a
+dedicated encrypted NVS partition. It starts the saved hotspot on power-up
+without a computer. This requires a dedicated, read- and write-protected
+`HMAC_UP` key in ESP32-S3 eFuse block `BLOCK_KEY5`. Programming that block is a
+separate irreversible provisioning step. Firmware rejects persistent
+provisioning until the protected key exists. Use `--stop` to pause for the
+current boot, `--resume` to start the saved profile, and `--forget` to clear it
+and disable automatic startup. To replace a certificate, stop the running
+hotspot and provision the new matching pair. Keep trusting the intended CA
+on clients. The encrypted profile covers the hotspot. The FAT32 vault still
+requires its own encryption before storing private memories. [ESP-IDF HMAC-backed NVS encryption](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/storage/nvs_encryption.html)
 
 Connect a separate client to the hotspot and open `https://192.168.4.1/` after
 trusting the intended certificate or issuing CA. Use a scoped client grant

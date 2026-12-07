@@ -14,6 +14,8 @@
 #include "nim_bench.h"
 #include "usb_storage.h"
 
+#define LINK_ACTIVE "LINK active https://192.168.4.1/"
+
 static bool input_desynchronized;
 static char link_frame[LINK_FRAME_LIMIT + 1];
 
@@ -53,6 +55,19 @@ static void report_submit_error(esp_err_t result)
         puts("ERR 429 command queue full");
     } else if (result != ESP_OK) {
         puts("ERR 503 storage unavailable");
+    }
+}
+
+static void report_link_result(esp_err_t result, const char *success)
+{
+    if (result == ESP_OK) {
+        puts(success);
+    } else if (result == ESP_ERR_NOT_SUPPORTED) {
+        puts("ERR 503 hotspot encryption key not provisioned");
+    } else if (result == ESP_ERR_NOT_FOUND) {
+        puts("ERR 404 no saved hotspot profile");
+    } else {
+        report_submit_error(result);
     }
 }
 
@@ -402,7 +417,7 @@ static void submit_line(char *line)
     } else if (strncmp(line, "nim-live ", 9) == 0) {
         result = start_nim_probe(line + 9);
     } else if (strcmp(line, "link-status") == 0) {
-        puts(brain_link_running() ? "LINK active https://192.168.4.1/" : "LINK inactive");
+        puts(brain_link_running() ? LINK_ACTIVE : "LINK inactive");
         return;
     } else if (strcmp(line, "link-peers") == 0) {
         brain_link_peer_status();
@@ -412,26 +427,33 @@ static void submit_line(char *line)
         if (result == ESP_OK) {
             puts("LINK inactive");
         }
-    } else if (strncmp(line, "link-start ", 11) == 0 || strncmp(line, "link-check ", 11) == 0) {
-        bool start_link = line[5] == 's';
+    } else if (strcmp(line, "link-resume") == 0) {
+        report_link_result(brain_link_start_saved(link_frame), LINK_ACTIVE);
+        return;
+    } else if (strcmp(line, "link-forget") == 0) {
+        report_link_result(brain_link_forget(), "LINK profile cleared");
+        return;
+    } else if (strncmp(line, "link-start ", 11) == 0 || strncmp(line, "link-check ", 11) == 0 ||
+               strncmp(line, "link-store ", 11) == 0) {
         unsigned long size;
-        if (!number(line + 11, LINK_FRAME_LIMIT, &size) || !size) {
-            result = ESP_ERR_INVALID_ARG;
-        } else {
-            bool complete = read_frame(link_frame, size);
-            link_frame[size] = 0;
-            result = !complete ? ESP_OK : start_link ? brain_link_start(link_frame, size) :
-                     brain_link_check(link_frame, size);
+        result = ESP_ERR_INVALID_ARG;
+        if (number(line + 11, LINK_FRAME_LIMIT, &size) && size) {
+            if (read_frame(link_frame, size)) {
+                link_frame[size] = 0;
+                if (line[5] == 'c') {
+                    result = brain_link_check(link_frame, size);
+                    report_submit_error(result);
+                } else {
+                    const bool save = strncmp(line, "link-store ", 11) == 0;
+                    report_link_result(brain_link_start(link_frame, size, save),
+                                       save ? "LINK profile saved" : LINK_ACTIVE);
+                }
+            }
             volatile char *clear = link_frame;
             for (size_t i = 0; i < size; ++i) {
                 clear[i] = 0;
             }
-            if (!complete || result == ESP_OK) {
-                if (complete && start_link) {
-                    puts("LINK active https://192.168.4.1/");
-                }
-                return;
-            }
+            return;
         }
     } else if (strncmp(line, "keeper-status ", 14) == 0) {
         result = usb_storage_submit(STORAGE_KEEPER_STATUS, line + 14, 0);
@@ -515,7 +537,7 @@ static void submit_line(char *line)
              "client-grant, client-revoke, client-find, client-read, client-meta, "
              "client-add, client-context, client-hybrid, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
              "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, "
-             "link-start, link-check, link-peers, link-stop, link-status, metrics");
+             "link-start, link-store, link-resume, link-forget, link-check, link-peers, link-stop, link-status, metrics");
         return;
     }
 
@@ -530,6 +552,12 @@ void app_main(void)
     if (error != ESP_OK) {
         ESP_LOGE("esp_brain", "USB storage startup failed: %s", esp_err_to_name(error));
         return;
+    }
+    error = brain_link_start_saved(link_frame);
+    if (error == ESP_OK) {
+        puts(LINK_ACTIVE);
+    } else if (error != ESP_ERR_NOT_FOUND && error != ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGW("esp_brain", "Saved hotspot startup failed: %s", esp_err_to_name(error));
     }
 
     char line[400];
@@ -550,6 +578,7 @@ void app_main(void)
              (used >= 10 && memcmp(line, "cache-add ", 10) == 0) ||
              (used >= 9 && memcmp(line, "nim-live ", 9) == 0) ||
              (used >= 11 && (memcmp(line, "link-start ", 11) == 0 ||
+                             memcmp(line, "link-store ", 11) == 0 ||
                              memcmp(line, "link-check ", 11) == 0)))) {
             // Consume the LF before switching from the command header to its raw body.
             continue;

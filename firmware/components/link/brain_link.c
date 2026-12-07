@@ -13,11 +13,16 @@
 #include "esp_https_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
 #include "lwip/sockets.h"
+#include "link_config.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/x509_crt.h"
 #include "nim_bench.h"
+#include "nvs.h"
 #include "storage_access.h"
 
 #define API_BODY_LIMIT (STORE_NOTE_LIMIT * 2 + 2048)
@@ -427,6 +432,29 @@ static void stop_network(void)
     }
 }
 
+static int random_for_key_check(void *unused, unsigned char *output, size_t size)
+{
+    (void)unused;
+    esp_fill_random(output, size);
+    return 0;
+}
+
+static bool matching_certificate(const char *certificate, const char *key)
+{
+    mbedtls_x509_crt leaf;
+    mbedtls_pk_context private_key;
+    mbedtls_x509_crt_init(&leaf);
+    mbedtls_pk_init(&private_key);
+    const bool match =
+        mbedtls_x509_crt_parse(&leaf, (const unsigned char *)certificate, strlen(certificate) + 1) == 0 &&
+        mbedtls_pk_parse_key(&private_key, (const unsigned char *)key, strlen(key) + 1,
+                             NULL, 0, random_for_key_check, NULL) == 0 &&
+        mbedtls_pk_check_pair(&leaf.pk, &private_key, random_for_key_check, NULL) == 0;
+    mbedtls_pk_free(&private_key);
+    mbedtls_x509_crt_free(&leaf);
+    return match;
+}
+
 int brain_link_running(void)
 {
     return server != NULL;
@@ -454,14 +482,36 @@ esp_err_t brain_link_stop(void)
     return error;
 }
 
-esp_err_t brain_link_start(char *frame, size_t size)
+esp_err_t brain_link_forget(void)
 {
+    esp_err_t result = link_config_forget();
+    if (result == ESP_OK && server) {
+        result = brain_link_stop();
+    }
+    return result;
+}
+
+esp_err_t brain_link_start_saved(char *frame)
+{
+    size_t size = LINK_FRAME_LIMIT;
+    esp_err_t result = link_config_read(frame, &size);
+    if (result == ESP_OK) {
+        return brain_link_start(frame, size, false);
+    }
+    wipe(frame, LINK_FRAME_LIMIT);
+    return result == ESP_ERR_NVS_NOT_FOUND ? ESP_ERR_NOT_FOUND : result;
+}
+
+esp_err_t brain_link_start(char *frame, size_t size, bool save)
+{
+    if (!size || size > LINK_FRAME_LIMIT) {
+        return ESP_ERR_INVALID_ARG;
+    }
     if (!nim_bench_reserve()) {
         wipe(frame, size);
         return ESP_ERR_INVALID_STATE;
     }
     cJSON *root = ai_parse_json(frame, size);
-    wipe(frame, size);
     const char *ssid = string(root, "ssid"), *password = string(root, "password");
     const char *certificate = string(root, "certificate"), *key = string(root, "key");
     const cJSON *audit = field(root, "peer_audit");
@@ -471,6 +521,9 @@ esp_err_t brain_link_start(char *frame, size_t size)
         certificate && strncmp(certificate, "-----BEGIN CERTIFICATE-----", 27) == 0 &&
         key && strncmp(key, "-----BEGIN ", 11) == 0) {
         error = start_network(ssid, password);
+        if (error == ESP_OK && save && !matching_certificate(certificate, key)) {
+            error = ESP_ERR_INVALID_ARG;
+        }
         if (error == ESP_OK) {
             peer_audit = cJSON_IsTrue(audit);
             atomic_store(&peer_context, 0);
@@ -493,7 +546,11 @@ esp_err_t brain_link_start(char *frame, size_t size)
             next_request = 0;
             error = register_handlers();
         }
+        if (error == ESP_OK && save) {
+            error = link_config_save(frame, size);
+        }
     }
+    wipe(frame, size);
     if (password) {
         wipe((void *)password, strlen(password));
     }

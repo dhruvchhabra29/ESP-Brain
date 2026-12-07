@@ -6,7 +6,7 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from clients import hotspot
 
@@ -44,3 +44,16 @@ class HotspotProfileTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "12–63"):
                 hotspot.hotspot_network(profile=self.profile)
         self.assertFalse(self.profile.exists())
+
+    def test_uart_start_distinguishes_temporary_and_persistent_profiles(self):
+        for persist, command, marker in (
+            (False, b"link-start ", b"LINK active https://192.168.4.1/"),
+            (True, b"link-store ", b"LINK profile saved"),
+        ):
+            with self.subTest(persist=persist), patch.object(hotspot, "expect") as expect:
+                uart = Mock()
+                frames = []
+                uart.write.side_effect = lambda frame: frames.append(bytes(frame))
+                hotspot.start(uart, "Example", "test passphrase", "certificate", "private key", persist=persist)
+                self.assertEqual(frames[0], command + str(len(frames[1])).encode() + b"\n")
+                expect.assert_called_with(uart, marker)
