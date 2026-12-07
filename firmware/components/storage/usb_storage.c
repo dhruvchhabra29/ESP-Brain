@@ -21,6 +21,7 @@
 #include "sdkconfig.h"
 #include "usb/msc_host_vfs.h"
 #include "usb/usb_host.h"
+#include "vault.h"
 
 #define MOUNT_PATH "/usb"
 #define COMMAND_QUEUE_SIZE 4
@@ -39,6 +40,7 @@ typedef struct {
     unsigned offset;
     int64_t expires;
     char id[STORE_ID_LENGTH + 1];
+    storage_scope_t scope;
 } request_t;
 
 static const char *const state_names[] = {
@@ -69,7 +71,11 @@ static msc_host_device_handle_t device;
 static msc_host_vfs_handle_t volume;
 static storage_state_t state;
 static unsigned mounted_epoch;
-static record_store_t store, inbox;
+static record_store_t store, inbox, wiki;
+static vault_index_t source_index;
+static storage_upload_t upload;
+static atomic_bool upload_busy;
+static unsigned upload_generation;
 
 static void show_color(rgb_color_t color)
 {
@@ -144,6 +150,7 @@ static void host_events(void *arg)
 static bool unmount_volume(void)
 {
     atomic_fetch_add(&generation, 1);
+    source_index.valid = 0;
     if (volume) {
         esp_err_t error = msc_host_vfs_unregister(volume);
         if (error != ESP_OK) {
@@ -217,6 +224,12 @@ static void mount_volume(void)
     }
     if (!result) {
         result = recover_collection(&inbox, "inbox");
+    }
+    if (!result) {
+        result = store_open_wiki(&wiki, MOUNT_PATH);
+    }
+    if (!result) {
+        result = recover_collection(&wiki, "wiki");
     }
     if (result) {
         ESP_LOGE(TAG, "Storage initialization failed: errno=%d", result);
@@ -300,6 +313,51 @@ static int uart_match(const store_record_t *record, void *context)
     return printf("MATCH %s %s %zu\n", record->id, record->sha256, record->size) < 0 ? EIO : 0;
 }
 
+static int select_scope(const unsigned char *metadata, size_t size, void *context)
+{
+    const request_t *request = context;
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    int error = vault_record_scope(metadata, size, project, topic);
+    if (error) {
+        return -error;
+    }
+    return (!request->scope.project[0] || strcmp(project, request->scope.project) == 0) &&
+           (!request->scope.topic[0] || strcmp(topic, request->scope.topic) == 0);
+}
+
+static int save_report(const contribution_t *report)
+{
+    // A failed receipt can still leave a committed bundle.
+    source_index.valid = 0;
+    store_record_t record;
+    int replayed;
+    int result = contribution_save(&inbox, report, available_bytes, media_guard,
+                                   NULL, &record, &replayed);
+    if (!result && !media_guard(NULL)) {
+        printf("%s %s %s %zu\n", replayed ? "INBOX_REPLAY" : "INBOX_SAVED",
+               record.id, record.sha256, record.size);
+    }
+    return result;
+}
+
+static int save_wiki_revision(void)
+{
+    const vault_revision_t revision = {
+        .page = {upload.scope.project, upload.scope.topic, upload.scope.page},
+        .parent = upload.parent[0] ? upload.parent : NULL,
+        .source_id = upload.source, .body = upload.body, .size = upload.size,
+    };
+    store_record_t record;
+    int replayed;
+    int result = vault_wiki_save(&wiki, &inbox, &revision, available_bytes, media_guard,
+                                 NULL, &record, &replayed);
+    if (!result && !media_guard(NULL)) {
+        printf("%s %s %s %zu\n", replayed ? "WIKI_REPLAY" : "WIKI_SAVED",
+               record.id, record.sha256, record.size);
+    }
+    return result;
+}
+
 static void run_request(request_t *request)
 {
     if (request->command == STORAGE_STATUS) {
@@ -375,32 +433,80 @@ static void run_request(request_t *request)
             .source = source,
             .source_size = sizeof(source) - 1,
         };
-        int replayed;
-        result = contribution_save(&inbox, &report, available_bytes, media_guard, NULL, &record, &replayed);
+        result = save_report(&report);
+        break;
+    }
+    case STORAGE_INBOX_ADD: {
+        const contribution_t report = {
+            .project_id = upload.scope.project, .topic = upload.scope.topic,
+            .contributor = upload.contributor, .source_id = upload.source,
+            .title = upload.title, .source = upload.body, .source_size = upload.size,
+            .created_at = upload.created[0] ? upload.created : NULL,
+            .evidence_date = upload.evidence[0] ? upload.evidence : NULL,
+        };
+        result = save_report(&report);
+        break;
+    }
+    case STORAGE_WIKI_ADD:
+        result = save_wiki_revision();
+        break;
+    case STORAGE_INBOX_READ:
+    case STORAGE_INBOX_PROVENANCE:
+    case STORAGE_WIKI_READ:
+    case STORAGE_WIKI_PROVENANCE: {
+        bool use_wiki = request->command == STORAGE_WIKI_READ ||
+                        request->command == STORAGE_WIKI_PROVENANCE;
+        record_store_t *collection = use_wiki ? &wiki : &inbox;
+        if (request->command == STORAGE_INBOX_READ || request->command == STORAGE_WIKI_READ) {
+            result = store_read(collection, request->id, &record, uart_sink, request);
+        } else {
+            result = store_read_provenance(collection, request->id, &record, uart_sink, request);
+        }
         if (!result && !media_guard(NULL)) {
-            printf("%s %s %s %zu\n", replayed ? "INBOX_REPLAY" : "INBOX_SAVED",
-                   record.id, record.sha256, record.size);
+            printf("\n%s_READ %s\n", use_wiki ? "WIKI" : "INBOX", record.id);
         }
         break;
     }
-    case STORAGE_INBOX_READ:
-    case STORAGE_INBOX_PROVENANCE:
-        if (request->command == STORAGE_INBOX_READ) {
-            result = store_read(&inbox, request->id, &record, uart_sink, request);
-        } else {
-            result = store_read_provenance(&inbox, request->id, &record, uart_sink, request);
-        }
-        if (!result && !media_guard(NULL)) {
-            printf("\nINBOX_READ %s\n", record.id);
-        }
-        break;
-    case STORAGE_INBOX_FIND: {
+    case STORAGE_INBOX_FIND:
+    case STORAGE_VAULT_FIND: {
         unsigned next;
         int more;
-        result = store_find_keyword(&inbox, request->id, request->offset, uart_match,
-                                    request_guard, request, &next, &more);
+        result = store_find_filtered(request->scope.wiki ? &wiki : &inbox,
+                                     request->id[0] ? request->id : NULL, request->offset,
+                                     request->command == STORAGE_VAULT_FIND ? select_scope : NULL,
+                                     uart_match, request_guard, request, &next, &more);
         if (!result && !media_guard(NULL)) {
             printf("FIND next=%u more=%d\n", next, more);
+        }
+        break;
+    }
+    case STORAGE_WIKI_HEAD: {
+        const vault_page_t page = {request->scope.project, request->scope.topic, request->scope.page};
+        char head[STORE_ID_LENGTH + 1];
+        int more;
+        result = vault_wiki_head(&wiki, &page, request->id[0] ? request->id : NULL,
+                                 request_guard, request, head, &more);
+        if (!result && !media_guard(NULL)) {
+            printf("HEAD %s more=%d\n", head[0] ? head : "-", more);
+        }
+        break;
+    }
+    case STORAGE_INDEX:
+        result = vault_index_rebuild(&source_index, &inbox, request_guard, request);
+        if (!result && !media_guard(NULL)) {
+            printf("INDEX records=%u partial=%d\n", source_index.count, source_index.partial);
+        }
+        break;
+    case STORAGE_DUPLICATE: {
+        if (!source_index.valid) {
+            result = vault_index_rebuild(&source_index, &inbox, request_guard, request);
+        }
+        char duplicate[STORE_ID_LENGTH + 1];
+        if (!result) {
+            result = vault_index_duplicate(&source_index, request->id, duplicate);
+        }
+        if (!result && !media_guard(NULL)) {
+            printf("DUPLICATE %s\n", duplicate[0] ? duplicate : "-");
         }
         break;
     }
@@ -428,6 +534,7 @@ static void run_request(request_t *request)
         case EEXIST: code = 409; break;
         case EINVAL: code = 400; break;
         case ETIMEDOUT: code = 408; break;
+        case EAGAIN: code = 503; break;
         }
         printf("ERR %d storage operation failed (errno=%d)\n", code, result);
     }
@@ -455,6 +562,9 @@ static void storage_worker(void *arg)
         request_t request;
         if (xQueueReceive(requests, &request, pdMS_TO_TICKS(20)) == pdTRUE) {
             run_request(&request);
+            if (request.command == STORAGE_INBOX_ADD || request.command == STORAGE_WIKI_ADD) {
+                atomic_store(&upload_busy, false);
+            }
         }
     }
 }
@@ -504,21 +614,60 @@ esp_err_t usb_storage_start(void)
     return error;
 }
 
-esp_err_t usb_storage_submit(storage_command_t command, const char *id, unsigned offset)
+static esp_err_t enqueue(request_t *request)
 {
-    if (command == STORAGE_INBOX_FIND ? !store_valid_keyword(id) : (id && !store_valid_id(id))) {
-        return ESP_ERR_INVALID_ARG;
-    }
     if (atomic_load(&event_overflow)) {
         return ESP_ERR_INVALID_STATE;
     }
-    request_t request = {
-        .command = command, .offset = offset,
-        .generation = atomic_load(&generation),
-        .expires = esp_timer_get_time() + COMMAND_EXPIRY_US,
-    };
-    if (id) {
-        strcpy(request.id, id);
+    request->expires = esp_timer_get_time() + COMMAND_EXPIRY_US;
+    return xQueueSend(requests, request, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t usb_storage_submit_scoped(storage_command_t command, const char *value, unsigned offset,
+                                   const storage_scope_t *scope)
+{
+    bool keyword = command == STORAGE_INBOX_FIND || command == STORAGE_VAULT_FIND;
+    if (value && !(keyword ? store_valid_keyword(value) : store_valid_id(value))) {
+        return ESP_ERR_INVALID_ARG;
     }
-    return xQueueSend(requests, &request, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    request_t request = {
+        .command = command, .offset = offset, .generation = atomic_load(&generation),
+    };
+    if (scope) {
+        request.scope = *scope;
+    }
+    if (value) {
+        strcpy(request.id, value);
+    }
+    return enqueue(&request);
+}
+
+esp_err_t usb_storage_submit(storage_command_t command, const char *id, unsigned offset)
+{
+    return usb_storage_submit_scoped(command, id, offset, NULL);
+}
+
+storage_upload_t *usb_storage_begin_upload(void)
+{
+    if (atomic_load(&event_overflow) || atomic_exchange(&upload_busy, true)) {
+        return NULL;
+    }
+    upload_generation = atomic_load(&generation);
+    memset(&upload, 0, sizeof(upload));
+    return &upload;
+}
+
+void usb_storage_cancel_upload(void)
+{
+    atomic_store(&upload_busy, false);
+}
+
+esp_err_t usb_storage_finish_upload(storage_command_t command)
+{
+    request_t request = {.command = command, .generation = upload_generation};
+    esp_err_t error = enqueue(&request);
+    if (error != ESP_OK) {
+        usb_storage_cancel_upload();
+    }
+    return error;
 }

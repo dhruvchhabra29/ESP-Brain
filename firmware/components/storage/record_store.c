@@ -18,7 +18,7 @@
 #endif
 
 #define MANIFEST_LIMIT 320
-#define PATH_LIMIT 160
+#define PATH_LIMIT 184
 #define RECOVERY_SCAN_LIMIT 4096
 
 int store_valid_id(const char *id)
@@ -63,10 +63,10 @@ static int ensure_directory(const char *path)
     return S_ISDIR(entry.st_mode) ? 0 : ENOTDIR;
 }
 
-static int open_collection(record_store_t *store, const char *trusted_mount, int inbox)
+static int open_collection(record_store_t *store, const char *trusted_mount,
+                           const char *collection, int has_provenance)
 {
-    store->has_provenance = inbox;
-    const char *collection = inbox ? "v2/raw/inbox" : "v1/records";
+    store->has_provenance = has_provenance;
     int written = snprintf(store->records, sizeof(store->records),
                            "%s/esp-brain/%s", trusted_mount, collection);
     if (written < 0 || (size_t)written >= sizeof(store->records)) {
@@ -89,12 +89,17 @@ static int open_collection(record_store_t *store, const char *trusted_mount, int
 
 int store_open(record_store_t *store, const char *trusted_mount)
 {
-    return open_collection(store, trusted_mount, 0);
+    return open_collection(store, trusted_mount, "v1/records", 0);
 }
 
 int store_open_inbox(record_store_t *store, const char *trusted_mount)
 {
-    return open_collection(store, trusted_mount, 1);
+    return open_collection(store, trusted_mount, "v2/raw/inbox", 1);
+}
+
+int store_open_wiki(record_store_t *store, const char *trusted_mount)
+{
+    return open_collection(store, trusted_mount, "v2/wiki/revisions", 1);
 }
 
 static int read_file(const char *path, void *data, size_t capacity, size_t *size)
@@ -437,6 +442,11 @@ int store_recover(record_store_t *store, store_guard_t guard, void *context,
     return error;
 }
 
+int store_inspect(record_store_t *store, const char *id, store_record_t *record)
+{
+    return store_valid_id(id) ? verify(store, id, 0, record) : EINVAL;
+}
+
 int store_read(record_store_t *store, const char *id, store_record_t *record,
                store_sink_t sink, void *context)
 {
@@ -551,11 +561,11 @@ static int contains_word(const unsigned char *bytes, size_t length, const char *
     return 0;
 }
 
-int store_find_keyword(record_store_t *store, const char *keyword, unsigned offset,
-                       store_match_t match, store_guard_t guard, void *context,
-                       unsigned *next, int *more)
+int store_find_filtered(record_store_t *store, const char *keyword, unsigned offset,
+                        store_select_t select, store_match_t match, store_guard_t guard,
+                        void *context, unsigned *next, int *more)
 {
-    if (!store_valid_keyword(keyword) || !match || offset > UINT_MAX - STORE_SEARCH_SCAN) {
+    if ((keyword && !store_valid_keyword(keyword)) || !match || offset > UINT_MAX - STORE_SEARCH_SCAN) {
         return EINVAL;
     }
     *next = offset;
@@ -592,7 +602,17 @@ int store_find_keyword(record_store_t *store, const char *keyword, unsigned offs
         if (error) {
             break;
         }
-        if (contains_word(store->scratch, record.size, keyword)) {
+        if (select) {
+            int selected = select(store->provenance, record.provenance_size, context);
+            if (selected < 0) {
+                error = -selected;
+                break;
+            }
+            if (!selected) {
+                continue;
+            }
+        }
+        if (!keyword || contains_word(store->scratch, record.size, keyword)) {
             error = match(&record, context);
             if (error) {
                 break;
@@ -604,4 +624,15 @@ int store_find_keyword(record_store_t *store, const char *keyword, unsigned offs
         error = errno;
     }
     return error;
+}
+
+
+int store_find_keyword(record_store_t *store, const char *keyword, unsigned offset,
+                       store_match_t match, store_guard_t guard, void *context,
+                       unsigned *next, int *more)
+{
+    if (!keyword) {
+        return EINVAL;
+    }
+    return store_find_filtered(store, keyword, offset, NULL, match, guard, context, next, more);
 }

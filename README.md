@@ -9,10 +9,10 @@ assistant. The appliance is designed to accept reports, maintain knowledge,
 enforce access, and retrieve context while the original computer is off.
 
 > **Current status:** The USB storage bench is built and verified on hardware.
-> It supports synthetic notes, checksum verification, export, safe eject,
-> and RGB storage states over a UART bench interface. The M2 build adds a
-> versioned raw inbox and offline keyword search, verified on the bench
-> with software unmount and remount. Use synthetic data on a spare, backed-up drive.
+> The UART bench supports checksummed FAT32 records, structured report intake,
+> a source-linked wiki, project/topic search, duplicate detection, and software
+> mount/eject. Use synthetic data on a spare, backed-up drive. Authentication,
+> context compilation, networking, and AI integration are later milestones.
 
 ## Architecture
 
@@ -86,7 +86,7 @@ measured against both a manual USB workflow and a software-only baseline.
 |---|---|
 | M0 Architecture migration | Revised architecture and verification baseline documented |
 | M1 Reliable persistent storage | FAT32 synthetic save, replay, reboot readback, independent checksum, safe eject, reconnect and export verified. Physical low space, sudden removal, and RGB color verification remain open. |
-| M2 Knowledge vault and offline engine | Raw inbox, provenance validation and bounded keyword search implemented. Wiki revisions and indexing remain planned. |
+| M2 Knowledge vault and offline engine | Structured inbox, filtered offline search, rebuildable source index, and immutable wiki history |
 | M3 Context compiler and memory firewall | Planned |
 | M4 NVIDIA NIM integration | Planned |
 | M5 Autonomous BrainKeeper | Planned |
@@ -246,8 +246,49 @@ spare drive stays connected.
 case-insensitive substring matching against verified source bytes. Each page
 examines up to 32 new directory entries and emits up to eight matches. If the footer
 says `more=1`, pass its `next` value as the offset while keeping the collection
-unchanged. Existing `export` covers the M1 record collection. Inbox-wide export,
-indexed search, rich filters, and derived wiki revisions are later work.
+unchanged. Existing `export` covers the M1 record collection. Inbox-wide backup export and ranked retrieval belong to later milestones.
+
+### M2 report and wiki workflow
+
+The UART bench accepts one upload at a time. Send a UTF-8 header ending in LF
+(or CRLF), wait for `BODY N`, then send exactly `N` source bytes. Wait for the
+save receipt before sending the next command. If an upload times out after
+`BODY N`, reset the device before issuing more commands so leftover bytes
+cannot be interpreted as commands. Use `-` for unknown dates or a root wiki
+revision. IDs used as project, topic, contributor, source key and page names
+use the lowercase identifier rules above.
+
+| Header or command | Behavior |
+|---|---|
+| `inbox-add PROJECT TOPIC CONTRIBUTOR SOURCE_KEY CREATED EVIDENCE N TITLE` | Store the original report and schema-2 provenance. The title may contain spaces. |
+| `vault-find inbox PROJECT TOPIC OFFSET TERM` | Filter verified inbox records by project and topic. Use `*` for any field or to list without a keyword. |
+| `vault-index` | Rebuild the in-memory source-hash index from verified inbox records. |
+| `inbox-duplicate ID` | Report another source with the same SHA-256 in the same project, while retaining both provenance records. |
+| `wiki-add PROJECT TOPIC PAGE PARENT SOURCE_ID N` | Append a synthetic Markdown revision linked to an inbox source and a parent revision. |
+| `wiki-head PROJECT TOPIC PAGE [AFTER]` | Follow up to 32 revisions. Use the returned ID as `AFTER` if `more=1`. |
+| `wiki-read ID` and `wiki-meta ID` | Read an exact revision body or its verified provenance. |
+| `vault-find wiki PROJECT TOPIC OFFSET TERM` | Search wiki revision history, including earlier revisions. Use `wiki-head` when the current page is needed. |
+
+New wiki pages have immutable revision bundles under
+`esp-brain/v2/wiki/revisions/<id>/`. An exact retry replays the same revision.
+A competing update from an already-used parent returns `409`. The writer
+checks that the source belongs to the same project and to the same topic
+when that source specifies one, then preserves the raw source ID and SHA-256.
+Bench updates are marked as reported evidence.
+
+The duplicate index holds up to 128 verified source entries and reports
+`partial=1` when it cannot cover the collection. A miss on a partial index
+returns a storage error so it cannot be mistaken for proof of uniqueness.
+The index is disposable and rebuilt after remount or a report mutation.
+Keyword retrieval scans the canonical records with a bounded page and remains
+available independently of the index. Legacy reports with unknown topics
+are included under `*`. Project and topic filters are retrieval controls at
+this stage. Per-client access enforcement starts in M3.
+
+To run the [full M2 hardware workflow](tests/hardware/vault_workflow.py), use
+the ESP-IDF Python environment and pass the actual UART port via `--port`.
+The test uses synthetic reports and wiki pages and leaves the drive ejected
+by software.
 
 ## Contributing
 

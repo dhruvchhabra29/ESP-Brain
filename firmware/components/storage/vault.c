@@ -1,0 +1,225 @@
+#include "vault.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    vault_index_t *index;
+    const record_store_t *store;
+    store_guard_t guard;
+    void *context;
+} index_build_t;
+
+static int index_guard(void *context)
+{
+    index_build_t *build = context;
+    return build->guard ? build->guard(build->context) : 0;
+}
+
+static int add_index_entry(const store_record_t *record, void *context)
+{
+    index_build_t *build = context;
+    vault_index_t *index = build->index;
+    if (index->count == VAULT_INDEX_LIMIT) {
+        return ENOBUFS;
+    }
+    vault_index_entry_t *entry = &index->entries[index->count];
+    char topic[CONTRIBUTION_ID_LIMIT + 1];
+    int error = vault_record_scope(build->store->provenance, record->provenance_size,
+                                   entry->project, topic);
+    if (error) {
+        return error;
+    }
+    strcpy(entry->id, record->id);
+    strcpy(entry->hash, record->sha256);
+    ++index->count;
+    return 0;
+}
+
+int vault_index_rebuild(vault_index_t *index, record_store_t *inbox,
+                        store_guard_t guard, void *context)
+{
+    index->count = 0;
+    index->partial = 0;
+    index->valid = 0;
+    index_build_t build = {index, inbox, guard, context};
+    unsigned next = 0;
+    int error, more;
+    do {
+        error = store_find_filtered(inbox, NULL, next, NULL, add_index_entry,
+                                    index_guard, &build, &next, &more);
+        if (error == ENOBUFS) {
+            index->partial = 1;
+            error = 0;
+            break;
+        }
+    } while (!error && more && next < VAULT_INDEX_SCAN_LIMIT);
+    if (more) {
+        index->partial = 1;
+    }
+    index->valid = !error;
+    return error;
+}
+
+int vault_index_duplicate(const vault_index_t *index, const char *id,
+                          char duplicate[STORE_ID_LENGTH + 1])
+{
+    duplicate[0] = 0;
+    if (!index->valid || !store_valid_id(id)) {
+        return EINVAL;
+    }
+    const vault_index_entry_t *source = NULL;
+    for (unsigned i = 0; i < index->count; ++i) {
+        if (strcmp(index->entries[i].id, id) == 0) {
+            source = &index->entries[i];
+            break;
+        }
+    }
+    if (!source) {
+        return index->partial ? EAGAIN : ENOENT;
+    }
+    for (unsigned i = 0; i < index->count; ++i) {
+        const vault_index_entry_t *entry = &index->entries[i];
+        if (entry != source && strcmp(entry->hash, source->hash) == 0 &&
+            strcmp(entry->project, source->project) == 0 &&
+            (!duplicate[0] || strcmp(entry->id, duplicate) < 0)) {
+            strcpy(duplicate, entry->id);
+        }
+    }
+    return !duplicate[0] && index->partial ? EAGAIN : 0;
+}
+
+static int valid_page(const vault_page_t *page)
+{
+    return page && contribution_valid_identifier(page->project) &&
+           contribution_valid_identifier(page->topic) && contribution_valid_identifier(page->page);
+}
+
+static int revision_id(const vault_page_t *page, const char *parent, char *id)
+{
+    char key[3 * CONTRIBUTION_ID_LIMIT + STORE_ID_LENGTH + 4];
+    int size = snprintf(key, sizeof(key), "%s:%s:%s:%s", page->project, page->topic,
+                        page->page, parent ? parent : "-");
+    char hash[STORE_HASH_LENGTH + 1];
+    int error = store_sha256(key, (size_t)size, hash);
+    if (!error) {
+        memcpy(id, hash, STORE_ID_LENGTH);
+        id[STORE_ID_LENGTH] = 0;
+    }
+    return error;
+}
+
+static int page_header(const vault_page_t *page, char *out, size_t capacity)
+{
+    return snprintf(out, capacity, "{\"schema_version\":1,\"record_type\":\"wiki_revision\","
+                    "\"project_id\":\"%s\",\"topic\":\"%s\",\"page_id\":\"%s\",",
+                    page->project, page->topic, page->page);
+}
+
+static int verify_page(record_store_t *wiki, const vault_page_t *page, const char *id)
+{
+    store_record_t record;
+    int error = store_inspect(wiki, id, &record);
+    if (error) {
+        return error;
+    }
+    char header[256];
+    size_t size = (size_t)page_header(page, header, sizeof(header));
+    return record.provenance_size >= size && memcmp(wiki->provenance, header, size) == 0 ? 0 : EINVAL;
+}
+
+int vault_wiki_save(record_store_t *wiki, record_store_t *inbox, const vault_revision_t *revision,
+                    store_space_t space, store_guard_t guard, void *context,
+                    store_record_t *record, int *replayed)
+{
+    if (!revision || !valid_page(&revision->page) || !store_valid_id(revision->source_id) ||
+        (revision->parent && !store_valid_id(revision->parent))) {
+        return EINVAL;
+    }
+    int error = guard ? guard(context) : 0;
+    if (error) {
+        return error;
+    }
+    if (revision->parent) {
+        error = verify_page(wiki, &revision->page, revision->parent);
+        if (error) {
+            return error;
+        }
+    }
+    store_record_t source;
+    error = store_inspect(inbox, revision->source_id, &source);
+    if (error) {
+        return error;
+    }
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    error = vault_record_scope(inbox->provenance, source.provenance_size, project, topic);
+    if (error) {
+        return error;
+    }
+    if (strcmp(project, revision->page.project) != 0 ||
+        (topic[0] && strcmp(topic, revision->page.topic) != 0)) {
+        return EINVAL;
+    }
+
+    char id[STORE_ID_LENGTH + 1];
+    error = revision_id(&revision->page, revision->parent, id);
+    if (error) {
+        return error;
+    }
+    char parent[STORE_ID_LENGTH + 3] = "null";
+    if (revision->parent) {
+        snprintf(parent, sizeof(parent), "\"%s\"", revision->parent);
+    }
+    char provenance[STORE_PROVENANCE_LIMIT];
+    int prefix = page_header(&revision->page, provenance, sizeof(provenance));
+    int suffix = snprintf(provenance + prefix, sizeof(provenance) - (size_t)prefix,
+                          "\"parent_id\":%s,\"source_id\":\"%s\",\"source_sha256\":\"%s\","
+                          "\"verification_state\":\"reported\",\"ingested_at\":null}\n",
+                          parent, source.id, source.sha256);
+    const store_payload_t payload = {
+        .note = revision->body, .size = revision->size,
+        .provenance = provenance, .provenance_size = (size_t)(prefix + suffix),
+    };
+    return store_save_bundle(wiki, id, &payload, space, guard, context, record, replayed);
+}
+
+int vault_wiki_head(record_store_t *wiki, const vault_page_t *page, const char *after,
+                    store_guard_t guard, void *context,
+                    char head[STORE_ID_LENGTH + 1], int *more)
+{
+    if (!valid_page(page) || (after && !store_valid_id(after))) {
+        return EINVAL;
+    }
+    head[0] = 0;
+    *more = 0;
+    if (after) {
+        int error = verify_page(wiki, page, after);
+        if (error) {
+            return error;
+        }
+        strcpy(head, after);
+    }
+    for (unsigned i = 0; i <= VAULT_WIKI_HOPS; ++i) {
+        int error = guard ? guard(context) : 0;
+        char child[STORE_ID_LENGTH + 1];
+        if (!error) {
+            error = revision_id(page, head[0] ? head : NULL, child);
+        }
+        if (!error) {
+            error = verify_page(wiki, page, child);
+            if (error == ENOENT) {
+                return 0;
+            }
+        }
+        if (error) {
+            return error;
+        }
+        if (i == VAULT_WIKI_HOPS) {
+            *more = 1;
+        } else {
+            strcpy(head, child);
+        }
+    }
+    return 0;
+}

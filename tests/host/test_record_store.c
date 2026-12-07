@@ -1,5 +1,6 @@
 #include "contribution.h"
 #include "record_store.h"
+#include "vault.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -67,7 +68,7 @@ static void test_interrupted_saves(const char *mount)
     static const char during_stage[] = "22222222222222222222222222222222";
     static const char before_commit[] = "33333333333333333333333333333333";
     static const char after_commit[] = "44444444444444444444444444444444";
-    char staging[160], marker[160];
+    char staging[192], marker[192];
     snprintf(staging, sizeof(staging), "%s/faults", mount);
     assert(mkdir(staging, 0700) == 0);
     assert(store_open(&store, staging) == 0);
@@ -181,7 +182,7 @@ static void test_inbox(const char *mount)
     report.source_id = "../escape";
     assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == EINVAL);
 
-    char committed[160], pending[160], path[180];
+    char committed[192], pending[192], path[212];
     snprintf(committed, sizeof(committed), "%s/%s", store.records, saved_id);
     snprintf(pending, sizeof(pending), "%s/%s.pending", store.records, saved_id);
     assert(rename(committed, pending) == 0);
@@ -195,6 +196,97 @@ static void test_inbox(const char *mount)
     assert(store_read(&store, saved_id, &record, collect, &output) == EILSEQ);
     assert(store_read_provenance(&store, saved_id, &record, collect, &output) == EILSEQ);
     assert(output.length == 0);
+}
+
+static record_store_t wiki;
+static vault_index_t index_cache;
+
+static void test_vault(const char *mount)
+{
+    static const char source[] = "# Bench report\nSynthetic fact about USB storage.\n";
+    contribution_t report = {
+        .project_id = "project-a", .topic = "storage", .contributor = "fixture",
+        .source_id = "report-a", .title = "Bench report",
+        .source = source, .source_size = sizeof(source) - 1,
+    };
+    assert(store_open_inbox(&store, mount) == 0);
+    assert(store_open_wiki(&wiki, mount) == 0);
+    char first[STORE_ID_LENGTH + 1], second[STORE_ID_LENGTH + 1], other[STORE_ID_LENGTH + 1];
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
+    strcpy(first, record.id);
+    report.source_id = "report-b";
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
+    strcpy(second, record.id);
+    report.project_id = "project-b";
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
+    strcpy(other, record.id);
+
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    assert(store_inspect(&store, first, &record) == 0);
+    assert(vault_record_scope(store.provenance, record.provenance_size, project, topic) == 0);
+    assert(strcmp(project, "project-a") == 0 && strcmp(topic, "storage") == 0);
+    assert(vault_index_rebuild(&index_cache, &store, NULL, NULL) == 0);
+    assert(index_cache.valid && !index_cache.partial);
+    char duplicate[STORE_ID_LENGTH + 1];
+    assert(vault_index_duplicate(&index_cache, first, duplicate) == 0);
+    assert(strcmp(duplicate, second) == 0);
+    assert(vault_index_duplicate(&index_cache, other, duplicate) == 0 && duplicate[0] == 0);
+
+    vault_revision_t revision = {
+        .page = {"project-a", "storage", "overview"}, .source_id = first,
+        .body = "First draft", .size = sizeof("First draft") - 1,
+    };
+    char head[STORE_ID_LENGTH + 1], initial[STORE_ID_LENGTH + 1];
+    int more;
+    assert(vault_wiki_head(&wiki, &revision.page, NULL, NULL, NULL, head, &more) == 0);
+    assert(!head[0] && !more);
+    revision.source_id = other;
+    assert(vault_wiki_save(&wiki, &store, &revision, ample_space, NULL, NULL,
+                          &record, &replayed) == EINVAL);
+    revision.source_id = first;
+    assert(vault_wiki_save(&wiki, &store, &revision, ample_space, NULL, NULL,
+                          &record, &replayed) == 0 && !replayed);
+    strcpy(initial, record.id);
+    assert(vault_wiki_save(&wiki, &store, &revision, ample_space, NULL, NULL,
+                          &record, &replayed) == 0 && replayed);
+    revision.body = "Second draft";
+    revision.size = sizeof("Second draft") - 1;
+    assert(vault_wiki_save(&wiki, &store, &revision, ample_space, NULL, NULL,
+                          &record, &replayed) == EEXIST);
+    revision.parent = first;
+    assert(vault_wiki_save(&wiki, &store, &revision, ample_space, NULL, NULL,
+                          &record, &replayed) == ENOENT);
+    revision.parent = initial;
+    assert(vault_wiki_save(&wiki, &store, &revision, ample_space, NULL, NULL,
+                          &record, &replayed) == 0 && !replayed);
+    char latest[STORE_ID_LENGTH + 1];
+    strcpy(latest, record.id);
+
+    assert(store_open_wiki(&wiki, mount) == 0);
+    assert(vault_wiki_head(&wiki, &revision.page, NULL, NULL, NULL, head, &more) == 0);
+    assert(!more && strcmp(head, latest) == 0);
+    output_t output = {0};
+    assert(store_read(&wiki, initial, &record, collect, &output) == 0);
+    assert(strcmp(output.bytes, "First draft") == 0);
+    output.length = 0;
+    assert(store_read_provenance(&wiki, latest, &record, collect, &output) == 0);
+    assert(strstr(output.bytes, initial) && strstr(output.bytes, first));
+    assert(vault_record_scope(wiki.provenance, record.provenance_size, project, topic) == 0);
+    assert(strcmp(project, "project-a") == 0 && strcmp(topic, "storage") == 0);
+
+    char key[24];
+    report.source_id = key;
+    for (unsigned i = 0; i < VAULT_INDEX_LIMIT; ++i) {
+        snprintf(key, sizeof(key), "partial-%03u", i);
+        assert(contribution_save(&store, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
+    }
+    assert(vault_index_rebuild(&index_cache, &store, NULL, NULL) == 0);
+    assert(index_cache.valid && index_cache.partial && index_cache.count == VAULT_INDEX_LIMIT);
+    assert(vault_index_duplicate(&index_cache, "ffffffffffffffffffffffffffffffff", duplicate) == EAGAIN);
+    hits_t hits = {0};
+    unsigned next;
+    assert(store_find_keyword(&store, "absent", 0, collect_match, NULL, &hits, &next, &more) == 0);
+    assert(hits.count == 0 && next == STORE_SEARCH_SCAN && more);
 }
 
 int main(int argc, char **argv)
@@ -219,7 +311,7 @@ int main(int argc, char **argv)
     assert(store_read(&store, id, &record, collect, &output) == 0);
     assert(output.length == 3 && memcmp(output.bytes, note, 3) == 0);
 
-    char committed[160], pending[160], partial[160], path[180];
+    char committed[192], pending[192], partial[192], path[212];
     snprintf(committed, sizeof(committed), "%s/%s", store.records, id);
     snprintf(pending, sizeof(pending), "%s/%s.pending", store.records, id);
     snprintf(partial, sizeof(partial), "%s/%s.pending", store.records, partial_id);
@@ -264,5 +356,9 @@ int main(int argc, char **argv)
     assert(store_save(&store, id, note, 3, space, NULL, &free_bytes, &record, &replayed) == EILSEQ);
     test_interrupted_saves(argv[1]);
     test_inbox(argv[1]);
-    puts("record_store: SHA-256, readback, retry, recovery, export, corruption, headroom, interrupted saves, and v2 contribution tests passed");
+    char vault_mount[192];
+    snprintf(vault_mount, sizeof(vault_mount), "%s/vault", argv[1]);
+    assert(mkdir(vault_mount, 0700) == 0);
+    test_vault(vault_mount);
+    puts("record_store: SHA-256, readback, retry, recovery, export, corruption, headroom, interrupted saves, v2 contributions, source index, and wiki revision tests passed");
 }

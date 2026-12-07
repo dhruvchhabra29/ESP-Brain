@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5,15 +6,172 @@
 
 #include "driver/uart.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "usb_storage.h"
 
-static void submit_line(const char *line)
+static bool input_desynchronized;
+
+static bool number(const char *text, unsigned long limit, unsigned long *value)
+{
+    if (!text || !text[0] || strspn(text, "0123456789") != strlen(text) || strlen(text) > 10) {
+        return false;
+    }
+    char *end;
+    errno = 0;
+    *value = strtoul(text, &end, 10);
+    return !errno && !*end && *value <= limit;
+}
+
+static bool copy_field(char *target, size_t capacity, const char *text, const char *unknown)
+{
+    if (!text || strlen(text) >= capacity) {
+        return false;
+    }
+    if (!unknown || strcmp(text, unknown) != 0) {
+        strcpy(target, text);
+    }
+    return true;
+}
+
+static bool copy_slug(char *target, const char *text, const char *wildcard)
+{
+    return copy_field(target, CONTRIBUTION_ID_LIMIT + 1, text, wildcard) &&
+           (wildcard && strcmp(text, wildcard) == 0 ? true : contribution_valid_identifier(text));
+}
+
+static void report_submit_error(esp_err_t result)
+{
+    if (result == ESP_ERR_INVALID_ARG) {
+        puts("ERR 400 invalid argument");
+    } else if (result == ESP_ERR_TIMEOUT) {
+        puts("ERR 429 command queue full");
+    } else if (result != ESP_OK) {
+        puts("ERR 503 storage unavailable");
+    }
+}
+
+static esp_err_t upload_report(char *line)
+{
+    char *cursor;
+    const char *command = strtok_r(line, " ", &cursor);
+    bool wiki = strcmp(command, "wiki-add") == 0;
+    storage_upload_t *frame = usb_storage_begin_upload();
+    if (!frame) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    const char *project = strtok_r(NULL, " ", &cursor);
+    const char *topic = strtok_r(NULL, " ", &cursor);
+    bool valid = copy_slug(frame->scope.project, project, NULL) &&
+                 copy_slug(frame->scope.topic, topic, NULL);
+    if (wiki) {
+        const char *page = strtok_r(NULL, " ", &cursor);
+        const char *parent = strtok_r(NULL, " ", &cursor);
+        const char *source = strtok_r(NULL, " ", &cursor);
+        valid = valid && copy_slug(frame->scope.page, page, NULL) &&
+                copy_field(frame->parent, sizeof(frame->parent), parent, "-") &&
+                (strcmp(parent, "-") == 0 || store_valid_id(parent)) &&
+                store_valid_id(source) && copy_field(frame->source, sizeof(frame->source), source, NULL);
+    } else {
+        const char *contributor = strtok_r(NULL, " ", &cursor);
+        const char *source = strtok_r(NULL, " ", &cursor);
+        const char *created = strtok_r(NULL, " ", &cursor);
+        const char *evidence = strtok_r(NULL, " ", &cursor);
+        valid = valid && copy_slug(frame->contributor, contributor, NULL) &&
+                copy_slug(frame->source, source, NULL) &&
+                copy_field(frame->created, sizeof(frame->created), created, "-") &&
+                copy_field(frame->evidence, sizeof(frame->evidence), evidence, "-");
+    }
+
+    unsigned long size;
+    const char *size_text = strtok_r(NULL, " ", &cursor);
+    if (!valid || !number(size_text, STORE_NOTE_LIMIT, &size) || size == 0 ||
+        (wiki && cursor && *cursor) ||
+        (!wiki && (!cursor || !*cursor || !copy_field(frame->title, sizeof(frame->title), cursor, NULL)))) {
+        usb_storage_cancel_upload();
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    frame->size = size;
+    printf("BODY %zu\n", frame->size);
+    fflush(stdout);
+    int64_t deadline = esp_timer_get_time() + 10 * 1000 * 1000LL;
+    size_t used = 0;
+    while (used < size && esp_timer_get_time() < deadline) {
+        size_t remaining = size - used;
+        int count = uart_read_bytes(UART_NUM_0, frame->body + used,
+                                   remaining > 256 ? 256 : remaining, pdMS_TO_TICKS(100));
+        if (count > 0) {
+            used += (size_t)count;
+        }
+    }
+    if (used != size) {
+        usb_storage_cancel_upload();
+        input_desynchronized = true;
+        puts("ERR 408 incomplete body; reset serial session");
+        return ESP_OK;
+    }
+    return usb_storage_finish_upload(wiki ? STORAGE_WIKI_ADD : STORAGE_INBOX_ADD);
+}
+
+static esp_err_t submit_scoped(char *line)
+{
+    storage_scope_t scope = {0};
+    char *cursor;
+    const char *command = strtok_r(line, " ", &cursor);
+    bool find = strcmp(command, "vault-find") == 0;
+    if (find) {
+        const char *kind = strtok_r(NULL, " ", &cursor);
+        if (!kind || (strcmp(kind, "wiki") != 0 && strcmp(kind, "inbox") != 0)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        scope.wiki = strcmp(kind, "wiki") == 0;
+    }
+    const char *project = strtok_r(NULL, " ", &cursor);
+    const char *topic = strtok_r(NULL, " ", &cursor);
+    if (!copy_slug(scope.project, project, find ? "*" : NULL) ||
+        !copy_slug(scope.topic, topic, find ? "*" : NULL)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (find) {
+        const char *position = strtok_r(NULL, " ", &cursor);
+        const char *keyword = strtok_r(NULL, " ", &cursor);
+        unsigned long offset;
+        if (!number(position, UINT_MAX - STORE_SEARCH_SCAN, &offset) || !keyword ||
+            strtok_r(NULL, " ", &cursor)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        return usb_storage_submit_scoped(STORAGE_VAULT_FIND, strcmp(keyword, "*") == 0 ? NULL : keyword,
+                                         (unsigned)offset, &scope);
+    }
+
+    const char *page = strtok_r(NULL, " ", &cursor);
+    const char *after = strtok_r(NULL, " ", &cursor);
+    if (!copy_slug(scope.page, page, NULL) || (after && strtok_r(NULL, " ", &cursor))) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return usb_storage_submit_scoped(STORAGE_WIKI_HEAD, after, 0, &scope);
+}
+
+static void submit_line(char *line)
 {
     esp_err_t result;
     if (strcmp(line, "status") == 0) {
         result = usb_storage_submit(STORAGE_STATUS, NULL, 0);
     } else if (strcmp(line, "mount") == 0) {
         result = usb_storage_submit(STORAGE_MOUNT, NULL, 0);
+    } else if (strncmp(line, "inbox-add ", 10) == 0 || strncmp(line, "wiki-add ", 9) == 0) {
+        result = upload_report(line);
+    } else if (strncmp(line, "vault-find ", 11) == 0 || strncmp(line, "wiki-head ", 10) == 0) {
+        result = submit_scoped(line);
+    } else if (strncmp(line, "wiki-read ", 10) == 0) {
+        result = usb_storage_submit(STORAGE_WIKI_READ, line + 10, 0);
+    } else if (strncmp(line, "wiki-meta ", 10) == 0) {
+        result = usb_storage_submit(STORAGE_WIKI_PROVENANCE, line + 10, 0);
+    } else if (strncmp(line, "inbox-duplicate ", 16) == 0) {
+        result = usb_storage_submit(STORAGE_DUPLICATE, line + 16, 0);
+    } else if (strcmp(line, "vault-index") == 0) {
+        result = usb_storage_submit(STORAGE_INDEX, NULL, 0);
     } else if (strcmp(line, "inbox-demo") == 0) {
         result = usb_storage_submit(STORAGE_INBOX_DEMO, NULL, 0);
     } else if (strncmp(line, "inbox-read ", 11) == 0) {
@@ -48,17 +206,12 @@ static void submit_line(const char *line)
                                 : ESP_ERR_INVALID_ARG;
     } else {
         puts("Commands: status, mount, eject, save-demo [id], read <id>, export [offset], "
-             "inbox-demo, inbox-read <id>, inbox-meta <id>, inbox-find [offset] <word>");
+             "inbox-demo, inbox-add, inbox-read, inbox-meta, inbox-find, inbox-duplicate, "
+             "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta");
         return;
     }
 
-    if (result == ESP_ERR_INVALID_ARG) {
-        puts("ERR 400 invalid argument");
-    } else if (result == ESP_ERR_TIMEOUT) {
-        puts("ERR 429 command queue full");
-    } else if (result != ESP_OK) {
-        puts("ERR 503 storage unavailable");
-    }
+    report_submit_error(result);
 }
 
 void app_main(void)
@@ -71,12 +224,21 @@ void app_main(void)
         return;
     }
 
-    char line[80];
+    char line[400];
     size_t used = 0;
     bool overflow = false;
     for (;;) {
         unsigned char byte;
         if (uart_read_bytes(UART_NUM_0, &byte, 1, portMAX_DELAY) != 1) {
+            continue;
+        }
+        if (input_desynchronized) {
+            continue;
+        }
+        if (byte == '\r' && !overflow &&
+            ((used >= 10 && memcmp(line, "inbox-add ", 10) == 0) ||
+             (used >= 9 && memcmp(line, "wiki-add ", 9) == 0))) {
+            // Consume the LF before switching from the command header to its raw body.
             continue;
         }
         if (byte == '\n' || byte == '\r') {
@@ -88,7 +250,7 @@ void app_main(void)
             }
             used = 0;
             overflow = false;
-        } else if (used == sizeof(line) - 1 || byte < 32 || byte > 126) {
+        } else if (used == sizeof(line) - 1 || byte < 32 || byte == 127) {
             overflow = true;
         } else if (!overflow) {
             line[used++] = (char)byte;

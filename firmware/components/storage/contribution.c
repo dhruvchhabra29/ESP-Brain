@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static bool valid_identifier(const char *id)
+int contribution_valid_identifier(const char *id)
 {
     if (!id) {
         return false;
@@ -123,8 +123,9 @@ int contribution_save(record_store_t *inbox, const contribution_t *report,
                       store_space_t space, store_guard_t guard, void *context,
                       store_record_t *record, int *replayed)
 {
-    if (!inbox->has_provenance || !report || !valid_identifier(report->project_id) ||
-        !valid_identifier(report->contributor) || !valid_identifier(report->source_id) ||
+    if (!inbox->has_provenance || !report || !contribution_valid_identifier(report->project_id) ||
+        !contribution_valid_identifier(report->contributor) || !contribution_valid_identifier(report->source_id) ||
+        (report->topic && !contribution_valid_identifier(report->topic)) ||
         !valid_date(report->created_at, true) || !valid_date(report->evidence_date, false)) {
         return EINVAL;
     }
@@ -152,13 +153,18 @@ int contribution_save(record_store_t *inbox, const contribution_t *report,
     if (report->evidence_date) {
         snprintf(evidence, sizeof(evidence), "\"%s\"", report->evidence_date);
     }
+    char topic[CONTRIBUTION_ID_LIMIT + 12] = "";
+    if (report->topic) {
+        snprintf(topic, sizeof(topic), "\"topic\":\"%s\",", report->topic);
+    }
     char provenance[STORE_PROVENANCE_LIMIT];
     length = snprintf(provenance, sizeof(provenance),
-                      "{\"schema_version\":1,\"record_type\":\"raw_contribution\","
-                      "\"project_id\":\"%s\",\"contributor\":\"%s\",\"source_id\":\"%s\",\"title\":\"%s\","
+                      "{\"schema_version\":%d,\"record_type\":\"raw_contribution\","
+                      "\"project_id\":\"%s\",%s\"contributor\":\"%s\",\"source_id\":\"%s\",\"title\":\"%s\","
                       "\"created_at\":%s,\"evidence_date\":%s,\"ingested_at\":null,"
                       "\"verification_state\":\"reported\",\"revision\":1}\n",
-                      report->project_id, report->contributor, report->source_id, escaped, created, evidence);
+                      report->topic ? 2 : 1, report->project_id, topic, report->contributor,
+                      report->source_id, escaped, created, evidence);
     if (length < 0 || (size_t)length >= sizeof(provenance)) {
         return EFBIG;
     }
@@ -167,4 +173,45 @@ int contribution_save(record_store_t *inbox, const contribution_t *report,
         .provenance = provenance, .provenance_size = (size_t)length,
     };
     return store_save_bundle(inbox, hash, &payload, space, guard, context, record, replayed);
+}
+
+
+static const unsigned char *read_slug(const unsigned char *data, const unsigned char *end,
+                                      const char *prefix, char *out)
+{
+    size_t prefix_size = strlen(prefix);
+    if ((size_t)(end - data) < prefix_size || memcmp(data, prefix, prefix_size) != 0) {
+        return NULL;
+    }
+    data += prefix_size;
+    const unsigned char *stop = memchr(data, '"', (size_t)(end - data));
+    if (!stop || stop - data > CONTRIBUTION_ID_LIMIT) {
+        return NULL;
+    }
+    size_t size = (size_t)(stop - data);
+    memcpy(out, data, size);
+    out[size] = 0;
+    return contribution_valid_identifier(out) ? stop + 1 : NULL;
+}
+
+int vault_record_scope(const unsigned char *metadata, size_t size,
+                       char project[CONTRIBUTION_ID_LIMIT + 1],
+                       char topic[CONTRIBUTION_ID_LIMIT + 1])
+{
+    static const char legacy[] = "{\"schema_version\":1,\"record_type\":\"raw_contribution\",\"project_id\":\"";
+    static const char current[] = "{\"schema_version\":2,\"record_type\":\"raw_contribution\",\"project_id\":\"";
+    if (!metadata || !size) {
+        return EILSEQ;
+    }
+    const unsigned char *end = metadata + size;
+    topic[0] = 0;
+    if (read_slug(metadata, end, legacy, project)) {
+        return 0;
+    }
+    static const char wiki[] = "{\"schema_version\":1,\"record_type\":\"wiki_revision\",\"project_id\":\"";
+    const unsigned char *after = read_slug(metadata, end, current, project);
+    if (!after) {
+        after = read_slug(metadata, end, wiki, project);
+    }
+    return after && read_slug(after, end, ",\"topic\":\"", topic) ? 0 : EILSEQ;
 }
