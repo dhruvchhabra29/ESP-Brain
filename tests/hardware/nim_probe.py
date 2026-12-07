@@ -71,6 +71,8 @@ def live(port, args):
     provisioning.update((name, getattr(args, name)) for name in options if getattr(args, name) is not None)
     provisioning["disable_thinking"] = args.disable_thinking or not (args.model or args.endpoint)
     provisioning["utc"] = int(time.time())
+    if args.source:
+        provisioning.update(source=args.source, source_hash=args.source_hash)
     frame = bytearray(json.dumps(provisioning, separators=(",", ":")), "ascii")
     provisioning.clear()
     try:
@@ -90,10 +92,17 @@ def main():
     parser.add_argument("--live", action="store_true", help="Authorize one synthetic probe to the selected provider")
     parser.add_argument("--endpoint", help="HTTPS chat-completions URL")
     parser.add_argument("--model", help="Model ID for the selected endpoint")
+    parser.add_argument("--source", help="Explicitly authorize transmission of this synthetic inbox report")
+    parser.add_argument("--source-hash", help="Verified SHA-256 of the selected report")
     parser.add_argument("--disable-thinking", action="store_true", help="Send Nemotron's thinking override to a compatible endpoint")
     for name in ("input-limit", "output-limit", "daily-requests", "daily-tokens"):
         parser.add_argument(f"--{name}", type=int)
     args = parser.parse_args()
+    if (args.source is None) != (args.source_hash is None) or (args.source and not args.live):
+        parser.error("Use --source and --source-hash together with --live")
+    if args.source and (not re.fullmatch("[0-9a-f]{32}", args.source)
+                        or not re.fullmatch("[0-9a-f]{64}", args.source_hash)):
+        parser.error("Invalid inbox ID or SHA-256")
     port = serial.Serial(baudrate=115200, timeout=0.25, write_timeout=3)
     port.port = args.port
     port.dtr = port.rts = False

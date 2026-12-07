@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
-enum job_event { DRAFT, APPROVAL, ARCHIVE };
+enum job_event { DRAFT, APPROVAL, ARCHIVE, SEMANTIC };
 
 static const char *const states[] = {"queued", "review", "approved", "archived", "duplicate"};
 
@@ -30,7 +30,7 @@ static int journal_key(const char *domain, const char *value, char id[STORE_ID_L
 
 static int event_key(enum job_event event, const char *source, char id[STORE_ID_LENGTH + 1])
 {
-    static const char *const domains[] = {"draft-v1", "approval-v1", "archive-v1"};
+    static const char *const domains[] = {"draft-v1", "approval-v1", "archive-v1", "semantic-v1"};
     return journal_key(domains[event], source, id);
 }
 
@@ -39,6 +39,12 @@ static int load_event(keeper_t *keeper, enum job_event event, const char *source
     char id[STORE_ID_LENGTH + 1];
     int result = event_key(event, source, id);
     return result ? result : store_inspect(keeper->jobs, id, record);
+}
+
+static int load_draft(keeper_t *keeper, const char *source, store_record_t *record)
+{
+    int result = load_event(keeper, SEMANTIC, source, record);
+    return result == ENOENT ? load_event(keeper, DRAFT, source, record) : result;
 }
 
 static int save_job(keeper_t *keeper, const char *id, const void *data, size_t size)
@@ -86,7 +92,7 @@ static int load_status(keeper_t *keeper, const store_record_t *source, const cha
 {
     *status = (keeper_status_t){.phase = KEEPER_QUEUED};
     store_record_t record;
-    int result = load_event(keeper, DRAFT, source->id, &record);
+    int result = load_draft(keeper, source->id, &record);
     if (result == ENOENT) {
         char key[STORE_ID_LENGTH + 1];
         result = key_for_evidence(source, project, topic, key);
@@ -206,7 +212,7 @@ int keeper_review(keeper_t *keeper, const char *source, store_sink_t sink, void 
         return result ? result : ENOENT;
     }
     store_record_t record;
-    result = load_event(keeper, DRAFT, source, &record);
+    result = load_draft(keeper, source, &record);
     return result ? result : sink(keeper->jobs->scratch, record.size, context);
 }
 
@@ -238,7 +244,7 @@ int keeper_apply(keeper_t *keeper, const char *source, keeper_status_t *status)
     if (result || status->phase != KEEPER_APPROVED) {
         return result;
     }
-    result = load_event(keeper, DRAFT, source, &record);
+    result = load_draft(keeper, source, &record);
     if (result) {
         return result;
     }
@@ -259,4 +265,63 @@ int keeper_apply(keeper_t *keeper, const char *source, keeper_status_t *status)
         strcpy(status->revision, record.id);
     }
     return result;
+}
+
+static int check_semantic(keeper_t *keeper, const char *source, const char *hash,
+                          store_record_t *record, char *project, char *topic)
+{
+    int result = verify_source(keeper, source, record, project, topic);
+    if (result) {
+        return result;
+    }
+    if (strcmp(record->sha256, hash)) {
+        return EACCES;
+    }
+    keeper_status_t status;
+    result = load_status(keeper, record, project, topic, &status);
+    if (result) {
+        return result;
+    }
+    if (status.phase != KEEPER_QUEUED && status.phase != KEEPER_REVIEW) {
+        return EALREADY;
+    }
+    store_record_t semantic;
+    result = load_event(keeper, SEMANTIC, source, &semantic);
+    return result == ENOENT ? 0 : result ? result : EALREADY;
+}
+
+int keeper_evidence(keeper_t *keeper, const char *source, const char *hash,
+                    char *output, size_t capacity)
+{
+    store_record_t record;
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    int result = check_semantic(keeper, source, hash, &record, project, topic);
+    if (result) {
+        return result;
+    }
+    if (record.size >= capacity || memchr(keeper->inbox->scratch, 0, record.size)) {
+        return EFBIG;
+    }
+    memcpy(output, keeper->inbox->scratch, record.size);
+    output[record.size] = 0;
+    return 0;
+}
+
+int keeper_stage_semantic(keeper_t *keeper, const char *source, const char *hash,
+                          const char *draft, size_t size)
+{
+    if (!draft || !size || size > KEEPER_DRAFT_LIMIT) {
+        return EINVAL;
+    }
+    store_record_t record;
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    int result = check_semantic(keeper, source, hash, &record, project, topic);
+    char key[STORE_ID_LENGTH + 1];
+    if (!result) {
+        result = key_for_evidence(&record, project, topic, key);
+    }
+    if (!result) {
+        result = save_job(keeper, key, source, STORE_ID_LENGTH);
+    }
+    return result ? result : save_event(keeper, SEMANTIC, source, draft, size);
 }

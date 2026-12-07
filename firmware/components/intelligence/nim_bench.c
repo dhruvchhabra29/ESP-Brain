@@ -2,6 +2,7 @@
 
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,8 @@
 
 #include "ai_json.h"
 #include "brain_intelligence.h"
+#include "brain_guard.h"
+#include "brain_keeper.h"
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
 #include "esp_http_client.h"
@@ -26,6 +29,7 @@
 #include "mbedtls/x509.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "storage_provider.h"
 
 #if !defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE) || !defined(CONFIG_MBEDTLS_HAVE_TIME_DATE)
 #error "The NIM probe requires the ESP-IDF certificate bundle and certificate validity date checks"
@@ -33,6 +37,7 @@
 
 #define NIM_NAMESPACE "brain_ai"
 #define NIM_STATE_KEY "probe_v1"
+#define NIM_JOB_KEY "report_v1"
 #define NIM_CONNECT_MS 12000
 #define NIM_HTTP_MS 8000
 #define NIM_GOT_IP BIT0
@@ -42,7 +47,7 @@ static char frame[NIM_PROVISION_LIMIT + 1];
 static atomic_bool busy;
 static ai_workspace_t workspace;
 
-// M4 emits only this explicit synthetic probe, never stored memory.
+// A probe without a source ID uses fixed synthetic evidence.
 static const ai_input_t fixture = {
     .source_id = "0123456789abcdef0123456789abcdef",
     .evidence = "The synthetic ESP Brain fixture saved and restored a test note over USB.",
@@ -51,7 +56,13 @@ static const ai_input_t fixture = {
 typedef struct {
     const char *ssid;
     const char *password;
+    const char *job_binding;
 } bench_network_t;
+
+typedef struct {
+    ai_state_t state;
+    char binding[STORE_HASH_LENGTH + 1];
+} report_state_t;
 
 static void wipe(void *data, size_t size)
 {
@@ -61,7 +72,7 @@ static void wipe(void *data, size_t size)
     }
 }
 
-static esp_err_t load_state(ai_state_t *state)
+static esp_err_t load_blob(const char *key, void *blob, size_t size)
 {
     esp_err_t error = nvs_flash_init();
     if (error != ESP_OK) {
@@ -70,33 +81,62 @@ static esp_err_t load_state(ai_state_t *state)
     nvs_handle_t handle;
     error = nvs_open(NIM_NAMESPACE, NVS_READONLY, &handle);
     if (error == ESP_OK) {
-        size_t size = sizeof(*state);
-        error = nvs_get_blob(handle, NIM_STATE_KEY, state, &size);
+        size_t length = size;
+        error = nvs_get_blob(handle, key, blob, &length);
         nvs_close(handle);
-        if (error == ESP_OK && (size != sizeof(*state) || !ai_state_valid(state))) {
+        if (error == ESP_OK && length != size) {
             return ESP_ERR_INVALID_STATE;
         }
-    }
-    if (error == ESP_ERR_NVS_NOT_FOUND) {
-        *state = (ai_state_t){.version = BRAIN_AI_STATE_VERSION};
-        return ESP_OK;
     }
     return error;
 }
 
+static esp_err_t load_state(ai_state_t *state)
+{
+    esp_err_t error = load_blob(NIM_STATE_KEY, state, sizeof(*state));
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        *state = (ai_state_t){.version = BRAIN_AI_STATE_VERSION};
+        return ESP_OK;
+    }
+    return error == ESP_OK && !ai_state_valid(state) ? ESP_ERR_INVALID_STATE : error;
+}
+
 static int save_state(const ai_state_t *state, void *context)
 {
-    (void)context;
+    const bench_network_t *network = context;
     nvs_handle_t handle;
     esp_err_t error = nvs_open(NIM_NAMESPACE, NVS_READWRITE, &handle);
     if (error == ESP_OK) {
-        error = nvs_set_blob(handle, NIM_STATE_KEY, state, sizeof(*state));
+        if (network && network->job_binding) {
+            report_state_t job = {.state = *state};
+            strcpy(job.binding, network->job_binding);
+            error = nvs_set_blob(handle, NIM_JOB_KEY, &job, sizeof(job));
+        } else {
+            error = nvs_set_blob(handle, NIM_STATE_KEY, state, sizeof(*state));
+        }
         if (error == ESP_OK) {
             error = nvs_commit(handle);
         }
         nvs_close(handle);
     }
     return error == ESP_OK ? 0 : -1;
+}
+
+static esp_err_t load_report_state(ai_state_t *state, const char *binding)
+{
+    report_state_t previous;
+    esp_err_t error = load_blob(NIM_JOB_KEY, &previous, sizeof(previous));
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        *state = (ai_state_t){.version = BRAIN_AI_STATE_VERSION};
+        return ESP_OK;
+    }
+    if (error != ESP_OK || !ai_state_valid(&previous.state) ||
+        !guard_valid_hex(previous.binding)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    *state = previous.state;
+    bool pending = state->phase == AI_PENDING || state->phase == AI_RETRY || state->phase == AI_IN_FLIGHT;
+    return pending && strcmp(binding, previous.binding) ? ESP_ERR_INVALID_ARG : ESP_OK;
 }
 
 static void status_line(ai_result_t result, const ai_state_t *state)
@@ -331,23 +371,66 @@ static unsigned number_field(const cJSON *object, const char *name, unsigned fal
     return (unsigned)item->valuedouble;
 }
 
+static ai_result_t report_fixture(const ai_config_t *config, const char *request, size_t size,
+                                  ai_reply_t *reply, void *context)
+{
+    (void)config;
+    (void)size;
+    const char *source = context;
+    if (!strstr(request, source)) {
+        return AI_BAD_RESPONSE;
+    }
+    const char envelope[] =
+        "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\""
+        "{\\\"schema_version\\\":1,\\\"summary\\\":\\\"Synthetic provider proposal\\\",\\\"facts\\\":["
+        "{\\\"text\\\":\\\"Synthetic report received\\\",\\\"source_id\\\":\\\"%s\\\"}]}\"}}],"
+        "\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":45,\"total_tokens\":145}}";
+    reply->length = (size_t)snprintf(reply->body, sizeof(reply->body), envelope, source);
+    reply->status = 200;
+    reply->json = 1;
+    return AI_OK;
+}
+
+static int ephemeral_state(const ai_state_t *state, void *context)
+{
+    (void)state;
+    (void)context;
+    return 0;
+}
+
+static ai_result_t stage_proposal(storage_provider_t *job, const ai_proposal_t *proposal)
+{
+    char *draft = workspace.reply.body;
+    size_t used = (size_t)snprintf(draft, KEEPER_DRAFT_LIMIT,
+        "# Semantic proposal for review\n\nSource: %s\nSHA-256: %s\n\n"
+        "Model inference. Verify against original evidence.\n\n    %s\n",
+        job->id, job->source_hash, proposal->summary);
+    for (unsigned i = 0; i < proposal->count; ++i) {
+        int size = snprintf(draft + used, KEEPER_DRAFT_LIMIT - used, "    - %s\n", proposal->facts[i]);
+        if (size < 0 || (size_t)size >= KEEPER_DRAFT_LIMIT - used) {
+            return AI_BAD_RESPONSE;
+        }
+        used += (size_t)size;
+    }
+    job->draft = draft;
+    job->draft_size = used;
+    return usb_storage_provider(job) ? AI_PERSIST : AI_OK;
+}
+
 static void live_probe(size_t size)
 {
     ai_state_t state = {0};
-    if (load_state(&state) != ESP_OK) {
-        wipe(frame, sizeof(frame));
-        status_line(AI_PERSIST, &state);
-        return;
-    }
     cJSON *root = ai_parse_json(frame, size);
     wipe(frame, sizeof(frame));
-    const bench_network_t network = {
+    bench_network_t network = {
         .ssid = string_field(root, "ssid", NULL), .password = string_field(root, "wifi_password", NULL),
     };
+    const char *source = string_field(root, "source", NULL), *hash = string_field(root, "source_hash", NULL);
+    bool mocked = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "mock_report"));
     const ai_config_t config = {
         .endpoint = string_field(root, "endpoint", BRAIN_NIM_ENDPOINT),
         .model = string_field(root, "model", BRAIN_NIM_MODEL),
-        .key = string_field(root, "key", NULL),
+        .key = mocked ? "mock-report" : string_field(root, "key", NULL),
         .input_tokens = number_field(root, "input_limit", 1024),
         .output_tokens = number_field(root, "output_limit", 384),
         .daily_requests = number_field(root, "daily_requests", 5),
@@ -356,25 +439,62 @@ static void live_probe(size_t size)
     };
     const cJSON *epoch = cJSON_GetObjectItemCaseSensitive(root, "utc");
     ai_result_t result = AI_CONFIG;
-    if (ai_config_valid(&config) && network.ssid && strlen(network.ssid) > 0 &&
+    bool wifi = network.ssid && strlen(network.ssid) > 0 &&
         strlen(network.ssid) <= 32 && network.password && strlen(network.password) >= 8 &&
-        strlen(network.password) <= 63 && cJSON_IsNumber(epoch) &&
+        strlen(network.password) <= 63;
+    if (ai_config_valid(&config) && (mocked ? source != NULL : wifi) && cJSON_IsNumber(epoch) &&
         epoch->valuedouble >= 1735689600.0 && epoch->valuedouble <= 4102444799.0 &&
-        (double)(uint64_t)epoch->valuedouble == epoch->valuedouble &&
-        (uint64_t)(epoch->valuedouble) / 86400 >= state.utc_day) {
+        (double)(uint64_t)epoch->valuedouble == epoch->valuedouble) {
         const struct timeval clock = {.tv_sec = (time_t)epoch->valuedouble};
-        if (settimeofday(&clock, NULL) == 0) {
+        if (mocked || settimeofday(&clock, NULL) == 0) {
+            ai_input_t input = fixture;
+            // Keep authorized evidence outside the adapter workspace, which the exchange reuses.
+            char evidence[1601], binding[STORE_HASH_LENGTH + 1];
+            storage_provider_t job = {.id = source, .source_hash = hash,
+                                       .evidence = evidence, .capacity = sizeof(evidence)};
             result = AI_OK;
-            if (state.phase != AI_PENDING && state.phase != AI_RETRY && state.phase != AI_IN_FLIGHT) {
-                result = ai_start(&state, save_state, NULL);
+            if (source || hash) {
+                int storage = usb_storage_provider(&job);
+                if (storage) {
+                    result = storage == ENODEV || storage == EAGAIN ? AI_PERSIST : AI_CONFIG;
+                } else {
+                    input = (ai_input_t){source, evidence};
+                }
+            }
+            if (result == AI_OK && mocked) {
+                state.version = BRAIN_AI_STATE_VERSION;
+            } else if (result == AI_OK && source) {
+                char tuple[416];
+                int length = snprintf(tuple, sizeof(tuple), "%s\n%s\n%s\n%s",
+                                      source, hash, config.endpoint, config.model);
+                if (length < 0 || (size_t)length >= sizeof(tuple) ||
+                    store_sha256(tuple, (size_t)length, binding) || load_report_state(&state, binding) != ESP_OK) {
+                    result = AI_PERSIST;
+                } else {
+                    network.job_binding = binding;
+                }
+            } else if (result == AI_OK && load_state(&state) != ESP_OK) {
+                result = AI_PERSIST;
+            }
+            if (result == AI_OK && (uint64_t)clock.tv_sec / 86400 < state.utc_day) {
+                result = AI_CONFIG;
+            }
+            ai_persist_t persist = mocked ? ephemeral_state : save_state;
+            void *context = mocked ? (void *)source : (void *)&network;
+            if (result == AI_OK && state.phase != AI_PENDING && state.phase != AI_RETRY && state.phase != AI_IN_FLIGHT) {
+                result = ai_start(&state, persist, context);
             }
             if (result == AI_OK) {
-                result = ai_step(&config, &fixture, (uint64_t)clock.tv_sec, &state, &workspace,
-                                 wifi_transport, save_state, (void *)&network);
+                result = ai_step(&config, &input, (uint64_t)clock.tv_sec, &state, &workspace,
+                                 mocked ? report_fixture : wifi_transport, persist, context);
             }
+            if (result == AI_OK && source) {
+                result = stage_proposal(&job, &workspace.proposal);
+            }
+            wipe(evidence, sizeof(evidence));
         }
     }
-    if (config.key) {
+    if (config.key && !mocked) {
         wipe((void *)config.key, strlen(config.key));
     }
     if (network.password) {

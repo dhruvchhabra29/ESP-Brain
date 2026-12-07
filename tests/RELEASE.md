@@ -40,10 +40,9 @@ synthetic identities and must be discarded after each test.
 
 ## Deployment gates
 
-- Complete NIM authentication/model validation with owner-provisioned credentials
-  and only synthetic evidence. Connect authorized live semantic results to
-  BrainKeeper, preserve reviewed revision provenance, and demonstrate provider
-  outage and queued recovery without exposing private data.
+- Complete NIM authentication and model validation with owner-provisioned
+  credentials and only synthetic evidence. Test the live reviewed BrainKeeper
+  proposal path, provider outage and queued recovery.
 - Power off the original computer and verify a second authorized client can
   compile and restore context. Revoke its grant, prove the denial, then repeat
   through the intended private VPN gateway from a separate network.

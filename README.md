@@ -91,7 +91,7 @@ measured against both a manual USB workflow and a software-only baseline.
 | M2 Knowledge vault and offline engine | Structured inbox, filtered offline search, rebuildable source index, and immutable wiki history |
 | M3 Context compiler and memory firewall | Project-scoped access, budgeted context, and offline checkpoint restore |
 | M4 NVIDIA NIM integration | Verified HTTPS adapter implemented, with mock-verified schema, quotas and recovery. Live provider verification pending. |
-| M5 Autonomous BrainKeeper | Offline queue, reviewed evidence drafts, idempotent publication and archive receipts. Live semantic maintenance pending. |
+| M5 Autonomous BrainKeeper | Offline queue, reviewed evidence and model drafts, idempotent publication and archive receipts. Live hosted verification pending. |
 | M6 Knowledge health and intelligence cache | Deterministic paged lint, evidence-date ranking and a scoped revision-bound cache |
 | M7 Dashboard, independent access and recovery | On-device HTTPS hotspot and dashboard, with encrypted host snapshots. Remote and at-rest deployment gates remain. |
 | M8 Automatic collection and cross-AI integration | Scoped REST client, reviewed reports, durable Git cursor and read-only MCP bridge |
@@ -389,8 +389,8 @@ privately prompts for a 2.4 GHz WPA2 network and provider key, and supplies UTC
 from the host clock for certificate validation and daily accounting. Enter
 credentials only at the local prompts. The firmware keeps provisioning in
 RAM, stops Wi-Fi after the attempt and prints only status and resource counts.
-The probe sends a built-in fixture and has no vault access. Use `--model` and
-`--endpoint` to select a compatible chat-completions service. TLS verifies the
+The default probe sends a built-in fixture. Use `--model` and `--endpoint`
+to select a compatible chat-completions service. TLS verifies the
 server with ESP-IDF's bundled CAs and hostname checks. Redirects are disabled.
 [ESP-IDF HTTPS client reference](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/protocols/esp_http_client.html)
 
@@ -428,9 +428,20 @@ SHA-256. Generated pages use the reserved `keeper-<inbox-id>` namespace.
 The worker writes the source-linked wiki revision first and archives the job
 by recording its revision ID. If interrupted between these writes, replay
 verifies the same wiki revision before recording the archive receipt. The
-raw inbox remains the canonical evidence. External semantic maintenance is
-pending. The [hardware workflow](tests/hardware/keeper_workflow.py) exercises
-the approval gate and restart behavior on a spare drive.
+raw inbox remains the canonical evidence. The
+[hardware workflow](tests/hardware/keeper_workflow.py) exercises approval,
+restart and validated model output using an on-device transport fixture.
+
+For an authorized synthetic inbox report, an owner can add `--source ID`
+and `--source-hash SHA256` to the private `nim_probe.py --live` command.
+The device verifies the bytes before sending them and accepts up to 1,600
+bytes, subject to the adapter's input budget. A validated proposal becomes
+the pending draft for that report. The owner must review and approve its
+new digest. Existing approvals prevent replacement. Job retry and usage
+state persists separately from the fixed probe, bound to the selected source,
+endpoint and model. One unresolved semantic attempt can be active at a time.
+Scheduled queue scanning continues with offline drafts. Model transmission
+requires explicit per-report authorization on the physical UART bench.
 
 ### M6 knowledge health and cache
 

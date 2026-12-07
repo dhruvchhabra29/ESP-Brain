@@ -25,6 +25,7 @@
 #include "led_strip.h"
 #include "sdkconfig.h"
 #include "storage_access.h"
+#include "storage_provider.h"
 #include "usb/msc_host_vfs.h"
 #include "usb/usb_host.h"
 #include "vault.h"
@@ -51,6 +52,7 @@ typedef struct {
     guard_client_t client;
     char digest[STORE_HASH_LENGTH + 1];
     storage_access_t *access;
+    storage_provider_t *provider;
     SemaphoreHandle_t completion;
 } request_t;
 
@@ -812,6 +814,23 @@ static void run_request(request_t *request)
         xSemaphoreGive(request->completion);
         return;
     }
+    if (request->command == STORAGE_PROVIDER) {
+        storage_provider_t *job = request->provider;
+        keeper_t keeper = keeper_on_volume();
+        keeper.guard = request_guard;
+        keeper.context = request;
+        int error = state == READY && keeper_ready &&
+                    request->generation == atomic_load(&generation) ? request_guard(request) : ENODEV;
+        if (!error && job->draft) {
+            error = keeper_stage_semantic(&keeper, job->id, job->source_hash, job->draft, job->draft_size);
+        } else if (!error) {
+            error = keeper_evidence(&keeper, job->id, job->source_hash, job->evidence, job->capacity);
+            job->generation = request->generation;
+        }
+        job->result = error;
+        xSemaphoreGive(request->completion);
+        return;
+    }
     if (request->command == STORAGE_STATUS) {
         printf("STATE %s\n", state_names[state]);
         return;
@@ -1028,6 +1047,7 @@ static void run_request(request_t *request)
     case STORAGE_CLIENT_REVOKE:
     case STORAGE_STATUS:
     case STORAGE_ACCESS:
+    case STORAGE_PROVIDER:
         break;
     }
 
@@ -1139,26 +1159,48 @@ static esp_err_t enqueue(request_t *request)
     return xQueueSend(requests, request, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
-int usb_storage_access(storage_access_t *access)
+static int wait_for_storage(request_t *request, int *result)
 {
-    if (!requests || !access || !access->output || !access->capacity) {
+    if (!requests) {
         return EINVAL;
     }
     SemaphoreHandle_t completion = xSemaphoreCreateBinary();
     if (!completion) {
         return ENOMEM;
     }
-    request_t request = {
-        .command = STORAGE_ACCESS, .generation = atomic_load(&generation),
-        .access = access, .completion = completion, .scope = access->scope,
-    };
+    request->completion = completion;
     int error = EAGAIN;
-    if (enqueue(&request) == ESP_OK) {
+    if (enqueue(request) == ESP_OK) {
         xSemaphoreTake(completion, portMAX_DELAY);
-        error = access->result;
+        error = *result;
     }
     vSemaphoreDelete(completion);
     return error;
+}
+
+int usb_storage_access(storage_access_t *access)
+{
+    if (!access || !access->output || !access->capacity) {
+        return EINVAL;
+    }
+    request_t request = {
+        .command = STORAGE_ACCESS, .generation = atomic_load(&generation),
+        .access = access, .scope = access->scope,
+    };
+    return wait_for_storage(&request, &access->result);
+}
+
+int usb_storage_provider(storage_provider_t *job)
+{
+    if (!job || !store_valid_id(job->id) || !guard_valid_hex(job->source_hash) ||
+        (!job->draft && (!job->evidence || !job->capacity))) {
+        return EINVAL;
+    }
+    request_t request = {
+        .command = STORAGE_PROVIDER, .provider = job,
+        .generation = job->draft ? job->generation : atomic_load(&generation),
+    };
+    return wait_for_storage(&request, &job->result);
 }
 
 esp_err_t usb_storage_submit_scoped(storage_command_t command, const char *value, unsigned offset,

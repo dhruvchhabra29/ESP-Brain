@@ -8,6 +8,7 @@
 *.key
 *.p12
 *.pfx
+*.snapshot
 **/build/
 **/managed_components/
 **/sdkconfig

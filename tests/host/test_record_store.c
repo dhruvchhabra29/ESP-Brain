@@ -453,6 +453,21 @@ static void test_keeper(const char *mount)
     report.source_id = "third";
     assert(contribution_save(&inbox, &report, ample_space, NULL, NULL, &second, &replayed) == 0);
     assert(keeper_prepare(&keeper, second.id, &status) == 0 && status.phase == KEEPER_REVIEW);
+    char provider_input[128], offline_digest[STORE_HASH_LENGTH + 1];
+    strcpy(offline_digest, status.draft_hash);
+    assert(keeper_evidence(&keeper, second.id, sha, provider_input, sizeof(provider_input)) == EACCES);
+    assert(keeper_evidence(&keeper, second.id, second.sha256, provider_input, 2) == EFBIG);
+    assert(keeper_evidence(&keeper, second.id, second.sha256, provider_input, sizeof(provider_input)) == 0);
+    assert(strcmp(provider_input, evidence) == 0);
+    static const char semantic[] = "# Synthetic provider review\n";
+    assert(keeper_stage_semantic(&keeper, second.id, second.sha256, semantic, sizeof(semantic) - 1) == 0);
+    assert(keeper_approve(&keeper, second.id, offline_digest, &status) == EINVAL);
+    assert(keeper_status(&keeper, second.id, &status) == 0 && status.phase == KEEPER_REVIEW);
+    strcpy(digest, status.draft_hash);
+    assert(keeper_approve(&keeper, second.id, digest, &status) == 0 && status.phase == KEEPER_APPROVED);
+    assert(keeper_stage_semantic(&keeper, second.id, second.sha256, semantic, sizeof(semantic) - 1) == EALREADY);
+    draft.length = 0;
+    assert(keeper_review(&keeper, second.id, collect, &draft) == 0 && strcmp(draft.bytes, semantic) == 0);
 }
 
 static void test_health_cache(const char *mount)
