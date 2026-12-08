@@ -70,13 +70,25 @@ def verify_workflow(port):
     send(port, f"inbox-duplicate {outside}")
     expect(port, b"DUPLICATE -")
 
-    send(port, "vault-find inbox m2-a storage 0 zirconium")
     hits = []
-    for _ in range(9):
-        match = line_matching(port, rb"(?:MATCH ([0-9a-f]{32}) [0-9a-f]{64} [0-9]+|FIND next=[0-9]+ more=0)")
-        if match[1] is None:
+    offset = 0
+    for _ in range(64):
+        send(port, f"vault-find inbox m2-a storage {offset} zirconium")
+        for _ in range(9):
+            match = line_matching(port, rb"MATCH ([0-9a-f]{32}) [0-9a-f]{64} [0-9]+|FIND next=([0-9]+) more=([01])")
+            if match[1] is None:
+                break
+            hits.append(match[1].decode())
+        else:
+            raise RuntimeError("Search page exceeded the match limit")
+        if match[3] == b"0":
             break
-        hits.append(match[1].decode())
+        next_offset = int(match[2])
+        if next_offset <= offset:
+            raise RuntimeError("Search pagination did not advance")
+        offset = next_offset
+    else:
+        raise RuntimeError("Search exceeded the fixture's page budget")
     if hits != [source]:
         raise RuntimeError(f"Unexpected scoped search results: {hits}")
 
@@ -124,9 +136,11 @@ def main():
     with port:
         reset(port)
         expect(port, b"usb_storage: READY")
-        revision = verify_workflow(port)
-        send(port, "eject")
-        expect(port, b"EJECTED safe to remove")
+        try:
+            revision = verify_workflow(port)
+        finally:
+            send(port, "eject")
+            expect(port, b"EJECTED safe to remove")
     print(f"M2 structured intake, filters, deduplication, wiki history and remount passed. Head {revision}")
 
 

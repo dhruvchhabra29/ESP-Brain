@@ -77,7 +77,7 @@ def write_bundle(output, ca, config):
     files = output / "client"
     files.mkdir(mode=0o700)
     shutil.copyfile(ca, files / "peer-ca.pem")
-    for name in ("peer_check.py", "brainlink.py"):
+    for name in ("peer_check.py", "brainlink.py", "private_input.py"):
         shutil.copyfile(ROOT / "clients" / name, files / name)
     (files / "fixture.json").write_text(json.dumps(config), encoding="utf-8")
     (files / "fixture.json").chmod(0o600)

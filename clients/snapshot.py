@@ -1,7 +1,6 @@
 """Create and verify encrypted snapshots of a quiescent ESP Brain FAT32 vault."""
 
 import argparse
-import getpass
 import hashlib
 import io
 import json
@@ -15,6 +14,11 @@ from pathlib import Path, PurePosixPath
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
+if __package__:
+    from .private_input import read_secret
+else:
+    from private_input import read_secret
 
 
 MAGIC = b"ESPBRAIN-SNAPSHOT-1\n"
@@ -188,12 +192,12 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
-    password = getpass.getpass("Independent snapshot passphrase: ").encode()
-    if len(password) < 16:
-        parser.error("Use a passphrase of at least 16 bytes")
     try:
+        password = read_secret("Independent snapshot passphrase: ").encode()
+        if len(password) < 16:
+            parser.error("Use a passphrase of at least 16 bytes")
         if args.action == "create":
-            if password != getpass.getpass("Confirm passphrase: ").encode():
+            if password != read_secret("Confirm passphrase: ").encode():
                 parser.error("Passphrases differ")
             records = create(args.source, args.destination, password)
         else:

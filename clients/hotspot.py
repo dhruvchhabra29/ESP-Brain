@@ -1,16 +1,19 @@
 """Provision the physically connected ESP Brain's HTTPS hotspot."""
 
 import argparse
-import getpass
 import json
 import os
 import stat
 import tempfile
 import time
-import warnings
 from pathlib import Path
 
 import serial
+
+if __package__:
+    from .private_input import read_secret
+else:
+    from private_input import read_secret
 
 
 DEFAULT_SSID = "ESP Brain"
@@ -33,12 +36,10 @@ def hotspot_network(ssid=None, *, profile=None):
         fd = os.open(profile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         name = DEFAULT_SSID if ssid is None else ssid
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            try:
-                password = getpass.getpass(f"Wi-Fi passphrase for {name!r}: ")
-            except (EOFError, getpass.GetPassWarning):
-                raise ValueError("Set the hotspot passphrase in a private local terminal") from None
+        try:
+            password = read_secret(f"Wi-Fi passphrase for {name!r}: ")
+        except ValueError:
+            raise ValueError("Set the hotspot passphrase in a private local terminal") from None
         validate_network(name, password)
         profile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=profile.parent) as output:

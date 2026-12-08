@@ -1,7 +1,6 @@
 """Scoped HTTPS client for ESP Brain, with explicit report submission."""
 
 import argparse
-import getpass
 import http.client
 import json
 import re
@@ -10,6 +9,11 @@ import sys
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
+
+if __package__:
+    from .private_input import read_secret
+else:
+    from private_input import read_secret
 
 
 ACTIONS = frozenset({"status", "context", "search", "read", "meta", "contribute", "checkpoint", "restore", "cache"})
@@ -86,7 +90,7 @@ def main():
         parameters = json.loads(request)
         if not isinstance(parameters, dict):
             raise ValueError("Expected a JSON object")
-        client = BrainLink(args.endpoint, args.client, getpass.getpass("Client token: "), args.trust)
+        client = BrainLink(args.endpoint, args.client, read_secret("Client token: "), args.trust)
         sys.stdout.buffer.write(client.request(args.action, **parameters))
     except (BrainLinkError, ValueError, OSError, http.client.HTTPException) as error:
         message = str(error) if isinstance(error, BrainLinkError) else "Check the request, certificate and connection."

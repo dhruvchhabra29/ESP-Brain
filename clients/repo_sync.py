@@ -1,18 +1,20 @@
 """Submit an explicitly selected repository report and advance its cursor after receipt."""
 
 import argparse
-import getpass
 import hashlib
+import http.client
 import json
 import os
 import tempfile
 from pathlib import Path
 
 try:
-    from .brainlink import BrainLink, arguments
+    from .brainlink import BrainLink, BrainLinkError, arguments
+    from .private_input import read_secret
     from .report import repository_report
 except ImportError:
-    from brainlink import BrainLink, arguments
+    from brainlink import BrainLink, BrainLinkError, arguments
+    from private_input import read_secret
     from report import repository_report
 
 
@@ -56,8 +58,11 @@ def main():
                         help="Approve submission of local Git commit subjects to the selected ESP Brain")
     parser.add_argument("repository", type=Path)
     args = parser.parse_args()
-    link = BrainLink(args.endpoint, args.client, getpass.getpass("Contributor token: "), args.trust)
-    receipt = sync(link, args.repository, args.client, args.project, args.topic, args.cursor)
+    try:
+        link = BrainLink(args.endpoint, args.client, read_secret("Contributor token: "), args.trust)
+        receipt = sync(link, args.repository, args.client, args.project, args.topic, args.cursor)
+    except (ValueError, OSError, BrainLinkError, http.client.HTTPException) as error:
+        parser.exit(1, f"Repository contribution failed: {error}\n")
     print(json.dumps(receipt) if receipt else "No new commits")
 
 
