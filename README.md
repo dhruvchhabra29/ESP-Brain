@@ -641,7 +641,11 @@ On the isolated-topic bench run, both device modes ranked all three expected
 reports first. Keyword mode took 892 ms median and returned 636 bytes.
 Hybrid took 1,145 ms and returned 1,183 bytes. SQLite matched all three and
 returned 165 bytes median in 0.03 ms, excluding index setup and I/O transfer.
-These measurements support keeping keyword retrieval as the default.
+On a populated test drive, the original one-page keyword scan missed all
+three new reports. The updated four-page scan retrieved all three, with one
+ranked first, at 2,781 ms median and 636 bytes. Hybrid ranked all three first
+at 3,188 ms and 926 bytes. Use the exact inbox source selector for a known
+report ID when it falls outside bounded discovery.
 
 ### M10 release validation
 
