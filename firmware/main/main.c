@@ -68,8 +68,10 @@ static void report_link_result(esp_err_t result, const char *success)
         puts("ERR 503 hotspot encryption key not provisioned");
     } else if (result == ESP_ERR_NOT_FOUND) {
         puts("ERR 404 no saved hotspot profile");
+    } else if (result == ESP_ERR_INVALID_ARG) {
+        puts("ERR 400 invalid hotspot request");
     } else {
-        report_submit_error(result);
+        printf("ERR 503 hotspot operation failed (%s)\n", esp_err_to_name(result));
     }
 }
 
@@ -486,7 +488,11 @@ static void submit_line(char *line)
                 link_frame[size] = 0;
                 if (line[5] == 'c') {
                     result = brain_link_check(link_frame, size);
-                    report_submit_error(result);
+                    if (result == ESP_ERR_INVALID_ARG) {
+                        puts("ERR 400 invalid HTTPS self-check request");
+                    } else if (result != ESP_OK) {
+                        printf("ERR 503 hotspot HTTPS self-check failed (%s)\n", esp_err_to_name(result));
+                    }
                 } else {
                     const bool save = strncmp(line, "link-store ", 11) == 0;
                     report_link_result(brain_link_start(link_frame, size, save),
