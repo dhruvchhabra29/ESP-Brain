@@ -9,7 +9,7 @@ import serial
 
 from context_checkpoint import response
 from nim_probe import pick_wifi, read_key, request_live
-from usb_persistence import expect, reset, send
+from usb_persistence import expect, pause_hotspot, reset, resume_hotspot, send
 from vault_workflow import line_matching, upload
 
 
@@ -105,6 +105,7 @@ def main():
     with port:
         reset(port)
         expect(port, b"usb_storage: READY")
+        restore_hotspot = pause_hotspot(port)
         try:
             while True:
                 credentials = pick_wifi(port)
@@ -124,6 +125,11 @@ def main():
         finally:
             send(port, "eject")
             expect(port, b"EJECTED safe to remove")
+            if restore_hotspot:
+                send(port, "link-status")
+                status = line_matching(port, rb"LINK (inactive|active https://192\.168\.4\.1/)")[1]
+                if status == b"inactive":
+                    resume_hotspot(port)
 
 
 if __name__ == "__main__":

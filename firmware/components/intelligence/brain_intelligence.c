@@ -107,6 +107,18 @@ ai_result_t ai_start(ai_state_t *state, ai_persist_t persist, void *context)
     return commit(state, &next, persist, context);
 }
 
+ai_result_t ai_finish_recovered(ai_state_t *state, ai_persist_t persist, void *context)
+{
+    if (!ai_state_valid(state) || state->phase != AI_IN_FLIGHT) {
+        return AI_CONFIG;
+    }
+    ai_state_t next = *state;
+    next.phase = AI_COMPLETE;
+    next.last_result = AI_OK;
+    next.retry_at = 0;
+    return commit(state, &next, persist, context);
+}
+
 static int valid_utf8(const char *text, size_t length)
 {
     const unsigned char *b = (const unsigned char *)text;
@@ -374,7 +386,7 @@ static ai_result_t status_result(unsigned status)
 
 ai_result_t ai_step(const ai_config_t *config, const ai_input_t *input, uint64_t now,
                     ai_state_t *state, ai_workspace_t *work, ai_transport_t transport,
-                    ai_persist_t persist, void *context)
+                    ai_accept_t accept, ai_persist_t persist, void *context)
 {
     memset(&work->proposal, 0, sizeof(work->proposal));
     if (!ai_config_valid(config) || !ai_state_valid(state) || !transport ||
@@ -426,11 +438,16 @@ ai_result_t ai_step(const ai_config_t *config, const ai_input_t *input, uint64_t
         result = AI_BAD_RESPONSE;
     }
     next = *state;
+    if (result == AI_OK) {
+        next.reported_tokens += work->proposal.prompt_tokens + work->proposal.completion_tokens;
+        if (accept) {
+            result = accept(&work->proposal, context);
+        }
+    }
     next.last_result = result;
     next.retry_at = 0;
     if (result == AI_OK) {
         next.phase = AI_COMPLETE;
-        next.reported_tokens += work->proposal.prompt_tokens + work->proposal.completion_tokens;
     } else if ((result == AI_RATE || result == AI_NETWORK) && next.attempts < BRAIN_AI_ATTEMPTS_MAX) {
         unsigned delay = 5u << (next.attempts - 1);
         if (work->reply.retry_after > delay) {

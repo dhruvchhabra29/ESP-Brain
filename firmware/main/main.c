@@ -414,6 +414,9 @@ static void submit_line(char *line)
         return;
     } else if (strcmp(line, "nim-mock") == 0) {
         result = start_nim_probe(NULL);
+    } else if (strcmp(line, "nim-stop-retries") == 0) {
+        puts(nim_bench_stop_retries() ? "NIM retries stopping" : "NIM no automatic retries");
+        return;
     } else if (strncmp(line, "nim-live ", 9) == 0) {
         result = start_nim_probe(line + 9);
     } else if (strcmp(line, "link-status") == 0) {
@@ -535,7 +538,7 @@ static void submit_line(char *line)
              "inbox-demo, inbox-add, inbox-read, inbox-meta, inbox-find, inbox-duplicate, "
              "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta, "
              "client-grant, client-revoke, client-find, client-read, client-meta, "
-             "client-add, client-context, client-hybrid, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
+             "client-add, client-context, client-hybrid, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, nim-stop-retries, "
              "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, "
              "link-start, link-store, link-resume, link-forget, link-check, link-peers, link-stop, link-status, metrics");
         return;

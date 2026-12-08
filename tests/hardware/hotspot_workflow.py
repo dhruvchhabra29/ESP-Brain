@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from usb_persistence import expect, reset, send
+from usb_persistence import expect, pause_hotspot, reset, resume_hotspot, send
 from vault_workflow import upload
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -39,11 +39,10 @@ def main():
         digest = hashlib.sha256(token.encode()).hexdigest()
         send(port, f"client-grant link-reader link-fixture read {digest}")
         expect(port, b"CLIENT_GRANTED link-reader")
-        send(port, "link-status")
-        expect(port, b"LINK inactive")
-        start(port, "esp-brain-test-" + secrets.token_hex(4), secrets.token_hex(16),
-              certificate.read_text(), key.read_text(), peer_audit=True)
+        restore_hotspot = pause_hotspot(port)
         try:
+            start(port, "esp-brain-test-" + secrets.token_hex(4), secrets.token_hex(16),
+                  certificate.read_text(), key.read_text(), peer_audit=True)
             send(port, "link-status")
             expect(port, b"LINK active https://192.168.4.1/")
             send(port, "nim-mock")
@@ -63,12 +62,13 @@ def main():
             send(port, "link-peers")
             expect(port, b"LINK_PEERS stations=0 context=0 restore=0 denied=0")
         finally:
-            send(port, "link-stop")
-            expect(port, b"LINK inactive")
+            pause_hotspot(port)
             send(port, "client-revoke link-reader")
             expect(port, b"CLIENT_REVOKED link-reader")
             send(port, "eject")
             expect(port, b"EJECTED safe to remove")
+            if restore_hotspot:
+                resume_hotspot(port)
     print("HTTPS hotspot, local verified TLS and scoped authorization, offline storage and shutdown passed.")
 
 

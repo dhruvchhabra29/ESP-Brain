@@ -38,7 +38,8 @@ int keeper_apply(keeper_t *keeper, const char *source, keeper_status_t *status);
 const char *keeper_phase_name(keeper_phase_t phase);
 
 // These entry points are for the physically authorized semantic worker.
-int keeper_evidence(keeper_t *keeper, const char *source, const char *hash,
+// EALREADY means a verified semantic draft exists for the same provider binding.
+int keeper_evidence(keeper_t *keeper, const char *source, const char *hash, const char *binding,
                     char *output, size_t capacity);
-int keeper_stage_semantic(keeper_t *keeper, const char *source, const char *hash,
+int keeper_stage_semantic(keeper_t *keeper, const char *source, const char *hash, const char *binding,
                           const char *draft, size_t size);

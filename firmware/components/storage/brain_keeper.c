@@ -282,20 +282,44 @@ static int check_semantic(keeper_t *keeper, const char *source, const char *hash
     if (result) {
         return result;
     }
-    if (status.phase != KEEPER_QUEUED && status.phase != KEEPER_REVIEW) {
-        return EALREADY;
-    }
     store_record_t semantic;
     result = load_event(keeper, SEMANTIC, source, &semantic);
-    return result == ENOENT ? 0 : result ? result : EALREADY;
+    if (result != ENOENT) {
+        return result ? result : EALREADY;
+    }
+    return status.phase == KEEPER_QUEUED || status.phase == KEEPER_REVIEW ? 0 : ECANCELED;
 }
 
-int keeper_evidence(keeper_t *keeper, const char *source, const char *hash,
+static int binding_key(const char *source, const char *binding, const char *draft_hash,
+                       char id[STORE_ID_LENGTH + 1])
+{
+    char tuple[STORE_ID_LENGTH + STORE_HASH_LENGTH * 2 + 3];
+    snprintf(tuple, sizeof(tuple), "%s:%s:%s", source, binding, draft_hash);
+    return journal_key("semantic-binding-v1", tuple, id);
+}
+
+int keeper_evidence(keeper_t *keeper, const char *source, const char *hash, const char *binding,
                     char *output, size_t capacity)
 {
     store_record_t record;
     char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
     int result = check_semantic(keeper, source, hash, &record, project, topic);
+    if (result == EALREADY && binding) {
+        store_record_t semantic, receipt;
+        char key[STORE_ID_LENGTH + 1];
+        result = load_event(keeper, SEMANTIC, source, &semantic);
+        if (!result) {
+            result = binding_key(source, binding, semantic.sha256, key);
+        }
+        if (!result) {
+            result = store_inspect(keeper->jobs, key, &receipt);
+        }
+        if (!result) {
+            return receipt.size == STORE_HASH_LENGTH &&
+                   memcmp(keeper->jobs->scratch, binding, STORE_HASH_LENGTH) == 0 ? EALREADY : EILSEQ;
+        }
+        return result == ENOENT ? ECANCELED : result;
+    }
     if (result) {
         return result;
     }
@@ -307,7 +331,7 @@ int keeper_evidence(keeper_t *keeper, const char *source, const char *hash,
     return 0;
 }
 
-int keeper_stage_semantic(keeper_t *keeper, const char *source, const char *hash,
+int keeper_stage_semantic(keeper_t *keeper, const char *source, const char *hash, const char *binding,
                           const char *draft, size_t size)
 {
     if (!draft || !size || size > KEEPER_DRAFT_LIMIT) {
@@ -322,6 +346,16 @@ int keeper_stage_semantic(keeper_t *keeper, const char *source, const char *hash
     }
     if (!result) {
         result = save_job(keeper, key, source, STORE_ID_LENGTH);
+    }
+    if (!result && binding) {
+        char draft_hash[STORE_HASH_LENGTH + 1];
+        result = store_sha256(draft, size, draft_hash);
+        if (!result) {
+            result = binding_key(source, binding, draft_hash, key);
+        }
+        if (!result) {
+            result = save_job(keeper, key, binding, STORE_HASH_LENGTH);
+        }
     }
     return result ? result : save_event(keeper, SEMANTIC, source, draft, size);
 }

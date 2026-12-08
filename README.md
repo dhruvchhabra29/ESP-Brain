@@ -172,10 +172,11 @@ idf.py -C firmware set-target esp32s3
 idf.py -C firmware build
 ```
 
-M4 uses ESP-IDF's 1500 KiB factory app partition to fit Wi-Fi and TLS. The
-factory app, NVS and PHY offsets are unchanged from M3. For an existing
-generated `sdkconfig`, select **Single factory app (large)** under
-**Partition Table** in `idf.py -C firmware menuconfig` before rebuilding.
+The custom [partition table](firmware/partitions.csv) reserves a 1500 KiB
+factory app and a separate encrypted hotspot configuration partition. The
+factory app, default NVS and PHY offsets are unchanged from M3. For an
+existing generated `sdkconfig`, select **Custom partition table CSV** under
+**Partition Table** in `idf.py -C firmware menuconfig` and use `partitions.csv`.
 Enable **mbedTLS certificate expiry check** under **Component config → mbedTLS**.
 Flash the bootloader, partition table and app together to upgrade from M3.
 
@@ -494,8 +495,12 @@ the pending draft for that report. The owner must review and approve its
 new digest. Existing approvals prevent replacement. Job retry and usage
 state persists separately from the fixed probe, bound to the selected source,
 endpoint and model. One unresolved semantic attempt can be active at a time.
-Scheduled queue scanning continues with offline drafts. Model transmission
-requires explicit per-report authorization on the physical UART bench.
+Add `--retry` to `nim_probe.py --live --source ID --source-hash SHA256` to let
+that authorized report retry transient failures within a two-minute window.
+Use `nim-stop-retries` over UART to stop further automatic attempts. After a
+power cycle, reauthorize the same report with private provisioning to resume
+its saved backoff. Automatic selection of new reports still needs the
+always-on scheduler and portable internet connection.
 
 For a complete live bench check, run
 `python tests/hardware/nim_live_workflow.py --port PORT` from a private

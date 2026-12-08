@@ -77,6 +77,7 @@ typedef struct {
 typedef ai_result_t (*ai_transport_t)(const ai_config_t *config, const char *body,
                                      size_t size, ai_reply_t *reply, void *context);
 typedef int (*ai_persist_t)(const ai_state_t *state, void *context);
+typedef ai_result_t (*ai_accept_t)(const ai_proposal_t *proposal, void *context);
 
 int ai_config_valid(const ai_config_t *config);
 int ai_state_valid(const ai_state_t *state);
@@ -84,6 +85,8 @@ const char *ai_result_name(ai_result_t result);
 ai_result_t ai_start(ai_state_t *state, ai_persist_t persist, void *context);
 ai_result_t ai_step(const ai_config_t *config, const ai_input_t *input, uint64_t now,
                     ai_state_t *state, ai_workspace_t *work, ai_transport_t transport,
-                    ai_persist_t persist, void *context);
+                    ai_accept_t accept, ai_persist_t persist, void *context);
+// Call only after verifying that this job's proposal was durably staged.
+ai_result_t ai_finish_recovered(ai_state_t *state, ai_persist_t persist, void *context);
 // The same fixture exercises host and firmware adapters without Wi-Fi or credentials.
 int ai_mock_check(ai_workspace_t *work);

@@ -43,9 +43,11 @@
 #define NIM_GOT_IP BIT0
 #define NIM_DISCONNECTED BIT1
 #define NIM_SCAN_LIMIT 24
+#define NIM_RETRY_WINDOW 120
 
 static char frame[NIM_PROVISION_LIMIT + 1];
 static atomic_bool busy;
+static atomic_bool retrying, stop_retries;
 static ai_workspace_t workspace;
 
 // A probe without a source ID uses fixed synthetic evidence.
@@ -58,6 +60,8 @@ typedef struct {
     const char *ssid;
     const char *password;
     const char *job_binding;
+    storage_provider_t *job;
+    unsigned mock_outages;
     bool scan;
 } bench_network_t;
 
@@ -129,7 +133,7 @@ static int save_state(const ai_state_t *state, void *context)
     return error == ESP_OK ? 0 : -1;
 }
 
-static esp_err_t load_report_state(ai_state_t *state, const char *binding)
+static esp_err_t load_report_state(ai_state_t *state, const char *binding, bool *same_job)
 {
     report_state_t previous;
     esp_err_t error = load_blob(NIM_JOB_KEY, &previous, sizeof(previous));
@@ -138,12 +142,14 @@ static esp_err_t load_report_state(ai_state_t *state, const char *binding)
         return ESP_OK;
     }
     if (error != ESP_OK || !ai_state_valid(&previous.state) ||
+        previous.binding[STORE_HASH_LENGTH] != 0 ||
         !guard_valid_hex(previous.binding)) {
         return ESP_ERR_INVALID_STATE;
     }
     *state = previous.state;
+    *same_job = strcmp(binding, previous.binding) == 0;
     bool pending = state->phase == AI_PENDING || state->phase == AI_RETRY || state->phase == AI_IN_FLIGHT;
-    return pending && strcmp(binding, previous.binding) ? ESP_ERR_INVALID_ARG : ESP_OK;
+    return pending && !*same_job ? ESP_ERR_INVALID_ARG : ESP_OK;
 }
 
 static void status_line(ai_result_t result, const ai_state_t *state)
@@ -464,9 +470,15 @@ static ai_result_t report_fixture(const ai_config_t *config, const char *request
 {
     (void)config;
     (void)size;
-    const char *source = context;
+    bench_network_t *network = context;
+    const char *source = network->job->id;
     if (!strstr(request, source)) {
         return AI_BAD_RESPONSE;
+    }
+    if (network->mock_outages) {
+        --network->mock_outages;
+        reply->status = 503;
+        return AI_OK;
     }
     const char envelope[] =
         "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\""
@@ -486,8 +498,10 @@ static int ephemeral_state(const ai_state_t *state, void *context)
     return 0;
 }
 
-static ai_result_t stage_proposal(storage_provider_t *job, const ai_proposal_t *proposal)
+static ai_result_t stage_proposal(const ai_proposal_t *proposal, void *context)
 {
+    const bench_network_t *network = context;
+    storage_provider_t *job = network->job;
     char *draft = workspace.reply.body;
     size_t used = (size_t)snprintf(draft, KEEPER_DRAFT_LIMIT,
         "# Semantic proposal for review\n\nSource: %s\nSHA-256: %s\n\n"
@@ -505,6 +519,36 @@ static ai_result_t stage_proposal(storage_provider_t *job, const ai_proposal_t *
     return usb_storage_provider(job) ? AI_PERSIST : AI_OK;
 }
 
+static ai_result_t run_attempts(const ai_config_t *config, const ai_input_t *input, uint64_t epoch,
+                                ai_state_t *state, bench_network_t *network, bool mock, bool retry)
+{
+    ai_transport_t transport = mock ? report_fixture : wifi_transport;
+    ai_persist_t persist = mock ? ephemeral_state : save_state;
+    ai_accept_t accept = network->job ? stage_proposal : NULL;
+    int64_t started = esp_timer_get_time();
+    uint64_t now = epoch;
+    ai_result_t result = ai_step(config, input, now, state, &workspace, transport, accept, persist, network);
+    while (retry && !atomic_load(&stop_retries) && state->phase == AI_RETRY &&
+           state->retry_at <= epoch + NIM_RETRY_WINDOW &&
+           (result == AI_NETWORK || result == AI_RATE || result == AI_WAIT)) {
+        printf("NIM_RETRY next_utc=%llu\n", (unsigned long long)state->retry_at);
+        now = epoch + (esp_timer_get_time() - started) / 1000000;
+        while (now < state->retry_at && !atomic_load(&stop_retries)) {
+            vTaskDelay(pdMS_TO_TICKS(250));
+            now = epoch + (esp_timer_get_time() - started) / 1000000;
+        }
+        if (atomic_load(&stop_retries) || now > epoch + NIM_RETRY_WINDOW) {
+            return AI_WAIT;
+        }
+        unsigned generation = network->job->generation;
+        if (usb_storage_provider(network->job) || network->job->generation != generation) {
+            return AI_PERSIST;
+        }
+        result = ai_step(config, input, now, state, &workspace, transport, accept, persist, network);
+    }
+    return result;
+}
+
 static void live_probe(size_t size)
 {
     ai_state_t state = {0};
@@ -515,6 +559,8 @@ static void live_probe(size_t size)
     };
     const char *source = string_field(root, "source", NULL), *hash = string_field(root, "source_hash", NULL);
     bool mocked = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "mock_report"));
+    const cJSON *retry_field = cJSON_GetObjectItemCaseSensitive(root, "retry");
+    const bool retry = cJSON_IsTrue(retry_field);
     const ai_config_t config = {
         .endpoint = string_field(root, "endpoint", BRAIN_NIM_ENDPOINT),
         .model = string_field(root, "model", BRAIN_NIM_MODEL),
@@ -539,7 +585,8 @@ static void live_probe(size_t size)
         if (wifi && !config.key && !source && !hash) {
             result = wifi_transport(NULL, NULL, 0, NULL, &network);
         }
-    } else if (ai_config_valid(&config) && (mocked ? source != NULL : wifi) && cJSON_IsNumber(epoch) &&
+    } else if (ai_config_valid(&config) && (mocked ? source != NULL : wifi) &&
+        (!retry_field || (cJSON_IsBool(retry_field) && (!retry || source))) && cJSON_IsNumber(epoch) &&
         epoch->valuedouble >= 1735689600.0 && epoch->valuedouble <= 4102444799.0 &&
         (double)(uint64_t)epoch->valuedouble == epoch->valuedouble) {
         const struct timeval clock = {.tv_sec = (time_t)epoch->valuedouble};
@@ -549,26 +596,37 @@ static void live_probe(size_t size)
             char evidence[1601], binding[STORE_HASH_LENGTH + 1];
             storage_provider_t job = {.id = source, .source_hash = hash,
                                        .evidence = evidence, .capacity = sizeof(evidence)};
+            bool already_staged = false, same_job = false;
             result = AI_OK;
-            if (source || hash) {
-                int storage = usb_storage_provider(&job);
-                if (storage) {
-                    result = storage == ENODEV || storage == EAGAIN ? AI_PERSIST : AI_CONFIG;
-                } else {
-                    input = (ai_input_t){source, evidence};
-                }
-            }
-            if (result == AI_OK && mocked) {
-                state.version = BRAIN_AI_STATE_VERSION;
-            } else if (result == AI_OK && source) {
+            if (!mocked && source && hash) {
                 char tuple[416];
                 int length = snprintf(tuple, sizeof(tuple), "%s\n%s\n%s\n%s",
                                       source, hash, config.endpoint, config.model);
                 if (length < 0 || (size_t)length >= sizeof(tuple) ||
-                    store_sha256(tuple, (size_t)length, binding) || load_report_state(&state, binding) != ESP_OK) {
-                    result = AI_PERSIST;
+                    store_sha256(tuple, (size_t)length, binding)) {
+                    result = AI_CONFIG;
                 } else {
+                    job.binding = binding;
                     network.job_binding = binding;
+                }
+            }
+            if (result == AI_OK && (source || hash)) {
+                int storage = usb_storage_provider(&job);
+                if (storage == EALREADY && !mocked) {
+                    already_staged = true;
+                } else if (storage) {
+                    result = storage == ENODEV || storage == EAGAIN ? AI_PERSIST : AI_CONFIG;
+                } else {
+                    input = (ai_input_t){source, evidence};
+                }
+                network.job = &job;
+            }
+            if (result == AI_OK && mocked) {
+                state.version = BRAIN_AI_STATE_VERSION;
+                network.mock_outages = retry ? 1 : 0;
+            } else if (result == AI_OK && source) {
+                if (load_report_state(&state, binding, &same_job) != ESP_OK) {
+                    result = AI_PERSIST;
                 }
             } else if (result == AI_OK && load_state(&state) != ESP_OK) {
                 result = AI_PERSIST;
@@ -577,16 +635,21 @@ static void live_probe(size_t size)
                 result = AI_CONFIG;
             }
             ai_persist_t persist = mocked ? ephemeral_state : save_state;
-            void *context = mocked ? (void *)source : (void *)&network;
-            if (result == AI_OK && state.phase != AI_PENDING && state.phase != AI_RETRY && state.phase != AI_IN_FLIGHT) {
-                result = ai_start(&state, persist, context);
-            }
-            if (result == AI_OK) {
-                result = ai_step(&config, &input, (uint64_t)clock.tv_sec, &state, &workspace,
-                                 mocked ? report_fixture : wifi_transport, persist, context);
-            }
-            if (result == AI_OK && source) {
-                result = stage_proposal(&job, &workspace.proposal);
+            if (result == AI_OK && already_staged) {
+                if (!same_job) {
+                    result = AI_CONFIG;
+                } else if (state.phase != AI_COMPLETE) {
+                    result = ai_finish_recovered(&state, persist, &network);
+                }
+            } else if (result == AI_OK) {
+                if (state.phase != AI_PENDING && state.phase != AI_RETRY && state.phase != AI_IN_FLIGHT) {
+                    result = ai_start(&state, persist, &network);
+                }
+                if (result == AI_OK) {
+                    atomic_store(&retrying, retry);
+                    result = run_attempts(&config, &input, (uint64_t)clock.tv_sec, &state, &network, mocked, retry);
+                    atomic_store(&retrying, false);
+                }
             }
             wipe(evidence, sizeof(evidence));
         }
@@ -631,6 +694,15 @@ void nim_bench_cancel(void)
     atomic_store(&busy, false);
 }
 
+bool nim_bench_stop_retries(void)
+{
+    if (!atomic_load(&retrying)) {
+        return false;
+    }
+    atomic_store(&stop_retries, true);
+    return true;
+}
+
 esp_err_t nim_bench_start(size_t size, int live)
 {
     if ((live && (!size || size > NIM_PROVISION_LIMIT)) || (!live && size)) {
@@ -638,6 +710,7 @@ esp_err_t nim_bench_start(size_t size, int live)
         return ESP_ERR_INVALID_ARG;
     }
     frame[size] = 0;
+    atomic_store(&stop_retries, false);
     if (xTaskCreate(probe_task, "nim_probe", 10240, (void *)(uintptr_t)size, 3, NULL) != pdPASS) {
         nim_bench_cancel();
         return ESP_ERR_NO_MEM;

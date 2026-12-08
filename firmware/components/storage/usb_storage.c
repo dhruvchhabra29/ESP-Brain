@@ -824,9 +824,11 @@ static void run_request(request_t *request)
         int error = state == READY && keeper_ready &&
                     request->generation == atomic_load(&generation) ? request_guard(request) : ENODEV;
         if (!error && job->draft) {
-            error = keeper_stage_semantic(&keeper, job->id, job->source_hash, job->draft, job->draft_size);
+            error = keeper_stage_semantic(&keeper, job->id, job->source_hash, job->binding,
+                                          job->draft, job->draft_size);
         } else if (!error) {
-            error = keeper_evidence(&keeper, job->id, job->source_hash, job->evidence, job->capacity);
+            error = keeper_evidence(&keeper, job->id, job->source_hash, job->binding,
+                                    job->evidence, job->capacity);
             job->generation = request->generation;
         }
         job->result = error;
@@ -1200,6 +1202,7 @@ int usb_storage_access(storage_access_t *access)
 int usb_storage_provider(storage_provider_t *job)
 {
     if (!job || !store_valid_id(job->id) || !guard_valid_hex(job->source_hash) ||
+        (job->binding && !guard_valid_hex(job->binding)) ||
         (!job->draft && (!job->evidence || !job->capacity))) {
         return EINVAL;
     }

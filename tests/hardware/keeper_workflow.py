@@ -11,7 +11,7 @@ from pathlib import Path
 import serial
 
 from context_checkpoint import response
-from usb_persistence import expect, reset, send
+from usb_persistence import expect, pause_hotspot, reset, resume_hotspot, send
 from vault_workflow import line_matching, upload
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -91,17 +91,26 @@ def main():
             send(port, f"keeper-prepare {semantic_id}")
             old_digest = line_matching(port, rb"KEEPER " + semantic_id.encode() + rb" review ([0-9a-f]{64}) -")[1]
 
-            def infer(digest, outcome):
+            def infer(digest, outcome, retry=False):
                 payload = json.dumps({"source": semantic_id, "source_hash": digest, "input_limit": 2048,
-                                      "utc": int(time.time()), "mock_report": True}).encode()
+                                      "utc": int(time.time()), "mock_report": True, "retry": retry}).encode()
                 send(port, f"nim-live {len(payload)}")
                 expect(port, f"BODY {len(payload)}".encode())
                 port.write(payload)
-                line_matching(port, rb"NIM result=" + outcome + rb" .*?")
+                if retry:
+                    line_matching(port, rb"NIM_RETRY next_utc=[0-9]+")
+                status = line_matching(port, rb"NIM result=" + outcome + rb" phase=[0-9]+ attempts=([0-9]+) .*?")
+                if retry and status[1] != b"2":
+                    raise RuntimeError("Mock provider did not recover after exactly one retry")
                 line_matching(port, rb"NIM_HEAP .*?")
 
-            infer("0" * 64, b"config")
-            infer(hashlib.sha256(semantic_source).hexdigest(), b"ok")
+            restore_hotspot = pause_hotspot(port)
+            try:
+                infer("0" * 64, b"config")
+                infer(hashlib.sha256(semantic_source).hexdigest(), b"ok", retry=True)
+            finally:
+                if restore_hotspot:
+                    resume_hotspot(port)
             send(port, f"keeper-approve {semantic_id} {old_digest.decode()}")
             expect(port, b"ERR 400 storage operation failed (errno=22)")
             send(port, f"keeper-review {semantic_id}")

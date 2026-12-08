@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path
 
 from context_checkpoint import save_checkpoint
-from usb_persistence import expect, reset, send
+from usb_persistence import expect, pause_hotspot, reset, resume_hotspot, send
 from vault_workflow import line_matching, upload
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -115,6 +115,7 @@ def workflow(port, output, timeout, ssid, password):
         ca, leaf, key, ca_name = certificate(Path(keys))
         reset(port)
         expect(port, b"usb_storage: READY")
+        restore_hotspot = pause_hotspot(port)
         try:
             fixture = b"# Peer test\nThe ESP Brain synthetic archive is available offline.\n"
             source = upload(port, f"inbox-add {project} {topic} uart {run} - - "
@@ -155,6 +156,8 @@ def workflow(port, output, timeout, ssid, password):
                 revoke(client)
             send(port, "eject")
             expect(port, b"EJECTED safe to remove")
+            if restore_hotspot:
+                resume_hotspot(port)
             record(summary, "closed")
 
 

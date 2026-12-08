@@ -5,6 +5,7 @@
 typedef struct {
     const char *id;
     const char *source_hash;
+    const char *binding;
     char *evidence;
     size_t capacity;
     const char *draft;

@@ -41,6 +41,25 @@ def expect(port, expected, budget=15):
     raise TimeoutError(f"Missing UART marker {expected.decode('ascii')}")
 
 
+def pause_hotspot(port):
+    send(port, "link-status")
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        status = port.readline().strip()
+        if status == b"LINK inactive":
+            return False
+        if status == b"LINK active https://192.168.4.1/":
+            send(port, "link-stop")
+            expect(port, b"LINK inactive")
+            return True
+    raise TimeoutError("Missing hotspot status")
+
+
+def resume_hotspot(port):
+    send(port, "link-resume")
+    expect(port, b"LINK active https://192.168.4.1/")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, help="ESP32 USB-to-UART port")

@@ -1,5 +1,6 @@
 #include "brain_intelligence.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 #define MOCK_NOW UINT64_C(1796601600)
@@ -31,6 +32,8 @@ typedef struct {
     ai_state_t disk;
     unsigned commits;
     unsigned fail_commit;
+    bool staged;
+    bool fail_stage;
 } fixture_t;
 
 static ai_result_t transport(const ai_config_t *selected, const char *body, size_t size,
@@ -64,9 +67,20 @@ static int persist(const ai_state_t *state, void *context)
     return 0;
 }
 
+static ai_result_t accept(const ai_proposal_t *proposal, void *context)
+{
+    fixture_t *mock = context;
+    if (mock->fail_stage || mock->disk.phase != AI_IN_FLIGHT ||
+        strcmp(proposal->summary, "Synthetic result") != 0) {
+        return AI_PERSIST;
+    }
+    mock->staged = true;
+    return AI_OK;
+}
+
 static ai_result_t step(ai_state_t *state, ai_workspace_t *work, fixture_t *mock, uint64_t now)
 {
-    return ai_step(&config, &input, now, state, work, transport, persist, mock);
+    return ai_step(&config, &input, now, state, work, transport, NULL, persist, mock);
 }
 
 static int basic_cases(ai_workspace_t *work)
@@ -153,6 +167,29 @@ static int persistence_cases(ai_workspace_t *work)
            step(&state, work, &mock, MOCK_NOW + 34) == AI_OK && state.requests == 2;
 }
 
+static int staging_cases(ai_workspace_t *work)
+{
+    fixture_t mock = {.status = 200, .response = good, .fail_stage = true};
+    ai_state_t state = {.version = BRAIN_AI_STATE_VERSION};
+    if (ai_start(&state, persist, &mock) != AI_OK ||
+        ai_step(&config, &input, MOCK_NOW, &state, work, transport, accept, persist, &mock) != AI_PERSIST ||
+        state.phase != AI_FAILED || state.reported_tokens != 125 || mock.staged || mock.calls != 1) {
+        return 0;
+    }
+    mock.fail_stage = false;
+    if (ai_start(&state, persist, &mock) != AI_OK) {
+        return 0;
+    }
+    mock.fail_commit = mock.commits + 2;
+    if (ai_step(&config, &input, MOCK_NOW + 1, &state, work, transport, accept, persist, &mock) != AI_PERSIST ||
+        !mock.staged || mock.disk.phase != AI_IN_FLIGHT || mock.calls != 2) {
+        return 0;
+    }
+    state = mock.disk;
+    return ai_finish_recovered(&state, persist, &mock) == AI_OK && state.phase == AI_COMPLETE &&
+           state.requests == 2 && state.reported_tokens == 125 && mock.calls == 2;
+}
+
 int ai_mock_check(ai_workspace_t *work)
 {
     ai_config_t invalid = config;
@@ -162,5 +199,5 @@ int ai_mock_check(ai_workspace_t *work)
     }
     invalid.endpoint = "https://name@example.test/v1/chat/completions";
     return !ai_config_valid(&invalid) && basic_cases(work) &&
-           response_cases(work) && persistence_cases(work);
+           response_cases(work) && persistence_cases(work) && staging_cases(work);
 }

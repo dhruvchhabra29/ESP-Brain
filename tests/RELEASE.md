@@ -29,6 +29,8 @@ synthetic identities and must be discarded after each test.
    Run `nim_probe.py` with no `--live` argument to confirm offline operation.
 3. Run `keeper_workflow.py` and `health_cache.py` to exercise publication
    authorization, restart, evidence, expiry and scoped cache retrieval.
+   The BrainKeeper fixture simulates one HTTP 503 and checks that a bounded
+   retry stages a reviewable proposal before the attempt completes.
 4. Run `hotspot_workflow.py` with the owner UART. Its synthetic certificate
    and grant test TLS and scoped requests on the board's own network stack.
    Run `peer_hotspot.py --port PORT --output NEW_PRIVATE_DIRECTORY` to test a
