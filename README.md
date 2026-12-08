@@ -145,11 +145,11 @@ measured against both a manual USB workflow and a software-only baseline.
 | M2 Knowledge vault and offline engine | Structured inbox, filtered offline search, rebuildable source index, and immutable wiki history |
 | M3 Context compiler and memory firewall | Project-scoped access, budgeted context, and offline checkpoint restore |
 | M4 NVIDIA NIM integration | Authenticated live Nemotron 3.5 Lightning call verified on ESP32-S3 |
-| M5 Autonomous BrainKeeper | Offline queue and owner-reviewed hosted proposal verified. Automatic semantic scheduling remains open. |
+| M5 Autonomous BrainKeeper | Offline queue, reviewed hosted proposal, and one persistent owner-authorized schedule. Re-arm privately after reboot. |
 | M6 Knowledge health and intelligence cache | Deterministic paged lint, evidence-date ranking and a scoped revision-bound cache |
-| M7 Dashboard, independent access and recovery | Standalone hotspot restore verified with a Windows client, with encrypted host snapshots. Private VPN access, physical backup recovery and vault encryption remain. |
+| M7 Dashboard, independent access and recovery | Standalone Windows restore verified. Encrypted snapshots and an opt-in sealed vault are available for testing. Physical recovery and private off-network access remain. |
 | M8 Automatic collection and cross-AI integration | Scoped REST client, reviewed reports, durable Git cursor and read-only MCP bridge |
-| M9 Advanced retrieval | Optional bounded lexical and character-trigram ranking, benchmarked on ESP32-S3 |
+| M9 Advanced retrieval | Bounded keyword and character-trigram ranking with an optional quantized ranking mode. |
 | M10 Hardware validation and release | Release verification harness and hardware soak. Deployment acceptance remains open. |
 
 The release demonstration will ingest a Codex report, preserve its source
@@ -588,8 +588,8 @@ provisioning until the protected key exists. Use `--stop` to pause for the
 current boot, `--resume` to start the saved profile, and `--forget` to clear it
 and disable automatic startup. To replace a certificate, stop the running
 hotspot and provision the new matching pair. Keep trusting the intended CA
-on clients. The encrypted profile covers the hotspot. The FAT32 vault still
-requires its own encryption before storing private memories. [ESP-IDF HMAC-backed NVS encryption](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/storage/nvs_encryption.html)
+on clients. The hotspot profile and the removable vault use separate keys.
+[ESP-IDF HMAC-backed NVS encryption](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/storage/nvs_encryption.html)
 
 Connect a separate client to the hotspot and open `https://192.168.4.1/` after
 trusting the intended certificate or issuing CA. Use a scoped client grant
@@ -619,14 +619,33 @@ record manifests before encrypting the snapshot with AES-GCM and a separate
 scrypt-derived recovery key. Restore to a new `esp-brain` directory on another
 volume. It checks all files before publishing the restored directory.
 Snapshots cover committed removable-storage records. Recreate client grants
-and provisioning on the replacement device. The mounted FAT32 vault remains
-plaintext. Use synthetic data until encrypted removable storage and the
-deployment acceptance tests are complete. [Authenticated encryption](https://cryptography.io/en/latest/hazmat/primitives/aead/) · [Scrypt](https://cryptography.io/en/latest/hazmat/primitives/key-derivation-functions/#scrypt)
+and provisioning on the replacement device. [Authenticated encryption](https://cryptography.io/en/latest/hazmat/primitives/aead/) · [Scrypt](https://cryptography.io/en/latest/hazmat/primitives/key-derivation-functions/#scrypt)
 
 ```bash
 python clients/snapshot.py create /mount/esp-brain /safe/location/vault.snapshot
 python clients/snapshot.py restore /safe/location/vault.snapshot /new/mount/esp-brain
 ```
+
+#### Sealed removable vault
+
+Restore a verified snapshot into a fresh `esp-brain` folder on a second FAT32
+drive using a separately generated 32-byte key. This encrypts notes,
+provenance, and manifests with AES-256-GCM bound to each logical record path.
+Keep the original drive until the replacement passes physical recovery tests.
+
+```sh
+python clients/vault_key.py /safe/location/vault.key
+python clients/snapshot.py restore /safe/location/vault.snapshot /new/mount/esp-brain --vault-key-file /safe/location/vault.key
+python clients/vault_key.py /safe/location/vault.key --port PORT
+```
+
+On insert or reboot, a sealed drive reports `LOCKED` until unlocked over
+trusted owner UART. Software eject clears the key. Keep the key and a backup
+copy in protected storage separate from the drive. Use `--vault-key-file`
+when taking a new encrypted snapshot from a sealed vault on a trusted host.
+An explicit restore without the flag produces a portable plaintext copy.
+FAT32 directory structure, record IDs and approximate sizes remain visible.
+Use synthetic data until physical recovery and deployment security are verified.
 
 ### M8 report and assistant clients
 

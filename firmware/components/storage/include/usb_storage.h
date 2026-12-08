@@ -3,6 +3,7 @@
 #include "esp_err.h"
 #include "brain_context.h"
 #include "brain_guard.h"
+#include "vault_encryption.h"
 
 typedef enum {
     STORAGE_STATUS,
@@ -42,12 +43,14 @@ typedef enum {
     STORAGE_CLIENT_CACHE,
     STORAGE_ACCESS,
     STORAGE_PROVIDER,
+    STORAGE_UNLOCK,
 } storage_command_t;
 
 esp_err_t usb_storage_start(void);
 unsigned usb_storage_stack_free(void);
 esp_err_t usb_storage_submit(storage_command_t command, const char *id, unsigned offset);
 esp_err_t usb_storage_approve(const char *id, const char *digest);
+int usb_storage_unlock(const unsigned char key[VAULT_KEY_SIZE]);
 
 
 typedef struct {

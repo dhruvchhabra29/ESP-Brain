@@ -70,10 +70,16 @@ synthetic identities and must be discarded after each test.
   and the original Mac off. After reconnecting UART, the synthetic grant was
   revoked and its checkpoint request was denied.
   Repeat through the intended private VPN gateway from a separate network.
-- Restore a verified encrypted snapshot on independent media and boot from it.
-  Verify the mounted vault encryption and credential lifecycle before storing
-  private data. Certificate trust, revocation, failed I/O and enforced scope
-  must be exercised on the deployed network.
+- Run `python tests/hardware/backup_restore.py` for a host check across all six
+  store collections. The optional source and restore volume flags target two
+  explicitly selected mounted media. For board acceptance, restore a sealed
+  vault onto independent physical FAT32 media and boot from it. Exercise
+  locked state, wrong key, unlock, exact readback, an encrypted new write,
+  eject, and recovery on the trusted host. Verify the credential lifecycle
+  before storing private data.
+   The `tests/hardware/sealed_vault.py` prepare and verify actions exercise
+   this path on a second spare volume. The harness rejects an existing
+   destination vault and never formats the target.
 - Measure power with a suitable USB meter, VBUS behavior, peak memory under
   live traffic, physical storage faults and long-running stability. Record
   equipment and test duration. Review device exposure and update procedures

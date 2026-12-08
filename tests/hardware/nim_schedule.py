@@ -47,7 +47,7 @@ def self_test(port):
     if ticket_status(port) != b"NIM_SCHEDULE empty":
         raise RuntimeError("A scheduled report already exists")
     marker = secrets.token_hex(6)
-    body = b"# Synthetic scheduled report\nThe ESP Brain fixture persisted this evidence.\n"
+    body = f"# Synthetic scheduled report\nThe ESP Brain fixture persisted evidence {marker}.\n".encode()
     report = upload(port, f"inbox-add schedule-bench recovery uart {marker} - - "
                     f"{len(body)} Scheduled report fixture", body, b"INBOX")
     due = int(time.time()) + 40
@@ -56,8 +56,9 @@ def self_test(port):
     try:
         if schedule(port, {**ticket, "arm": True}) != (b"config", 0):
             raise RuntimeError("An unqueued schedule accepted inference")
-        if schedule(port, ticket) != (b"ok", 0):
-            raise RuntimeError("The durable schedule was rejected")
+        outcome, attempts = schedule(port, ticket)
+        if outcome != b"ok" or attempts != 0:
+            raise RuntimeError(f"The durable schedule returned {outcome.decode('ascii')} with {attempts} attempts")
         send(port, "eject")
         expect(port, b"EJECTED safe to remove")
         reset(port)

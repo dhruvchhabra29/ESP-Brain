@@ -39,7 +39,7 @@
 static const char *TAG = "usb_storage";
 
 typedef enum {
-    DISCONNECTED, ENUMERATING, MOUNTING, READY, DRAINING, UNMOUNTED, ERROR,
+    DISCONNECTED, ENUMERATING, MOUNTING, READY, DRAINING, UNMOUNTED, LOCKED, ERROR,
 } storage_state_t;
 
 typedef struct {
@@ -53,13 +53,15 @@ typedef struct {
     char digest[STORE_HASH_LENGTH + 1];
     storage_access_t *access;
     storage_provider_t *provider;
+    const unsigned char *unlock_key;
+    int *unlock_result;
     SemaphoreHandle_t completion;
 } request_t;
 
 static const char *const state_names[] = {
     [DISCONNECTED] = "DISCONNECTED", [ENUMERATING] = "ENUMERATING",
     [MOUNTING] = "MOUNTING", [READY] = "READY", [DRAINING] = "DRAINING",
-    [UNMOUNTED] = "UNMOUNTED", [ERROR] = "ERROR",
+    [UNMOUNTED] = "UNMOUNTED", [LOCKED] = "LOCKED", [ERROR] = "ERROR",
 };
 
 typedef struct {
@@ -72,7 +74,7 @@ static const rgb_color_t state_colors[] = {
     [MOUNTING] = {24, 12, 0},
     [READY] = {0, 24, 0},
     [DRAINING] = {16, 0, 16},
-    [UNMOUNTED] = {0, 0, 24},
+    [UNMOUNTED] = {0, 0, 24}, [LOCKED] = {24, 0, 24},
     [ERROR] = {24, 0, 0},
 };
 
@@ -85,6 +87,8 @@ static msc_host_device_handle_t device;
 static msc_host_vfs_handle_t volume;
 static storage_state_t state;
 static unsigned mounted_epoch;
+static unsigned char vault_key[VAULT_KEY_SIZE];
+static bool encrypted_volume;
 static record_store_t store, inbox, wiki, checkpoints;
 static record_store_t keeper_jobs;
 static record_store_t cache;
@@ -176,6 +180,14 @@ static bool unmount_volume(void)
     source_index.valid = 0;
     keeper_ready = false;
     cache_ready = false;
+    encrypted_volume = false;
+    vault_wipe(vault_key, sizeof(vault_key));
+    vault_wipe(context_output, sizeof(context_output));
+    record_store_t *collections[] = {&store, &inbox, &wiki, &checkpoints, &keeper_jobs, &cache};
+    for (size_t i = 0; i < sizeof(collections) / sizeof(collections[0]); ++i) {
+        vault_wipe(collections[i]->scratch, sizeof(collections[i]->scratch));
+        vault_wipe(collections[i]->provenance, sizeof(collections[i]->provenance));
+    }
     if (volume) {
         esp_err_t error = msc_host_vfs_unregister(volume);
         if (error != ESP_OK) {
@@ -222,7 +234,49 @@ static int recover_collection(record_store_t *collection, const char *label)
     return result;
 }
 
-static void mount_volume(void)
+static int unlock_volume(const unsigned char *key)
+{
+    FILE *marker = fopen(MOUNT_PATH "/" VAULT_MARKER, "rb");
+    if (!marker) {
+        if (errno != ENOENT) {
+            return errno;
+        }
+        return key ? EACCES : 0;
+    }
+    unsigned char sealed[sizeof(VAULT_MARKER_TEXT) - 1 + VAULT_FILE_OVERHEAD + 1];
+    unsigned char plain[sizeof(VAULT_MARKER_TEXT) - 1];
+    const size_t size = fread(sealed, 1, sizeof(sealed), marker);
+    int result = ferror(marker) ? EIO : 0;
+    if (fclose(marker) != 0 && !result) {
+        result = EIO;
+    }
+    if (result) {
+        return result;
+    }
+    if (!key || size != sizeof(sealed) - 1 ||
+        vault_decrypt(key, VAULT_MARKER_LABEL, sealed, size, plain) ||
+        memcmp(plain, VAULT_MARKER_TEXT, sizeof(plain)) != 0) {
+        vault_wipe(plain, sizeof(plain));
+        return EACCES;
+    }
+    vault_wipe(plain, sizeof(plain));
+    memcpy(vault_key, key, sizeof(vault_key));
+    encrypted_volume = true;
+    return 0;
+}
+
+static int open_and_recover(record_store_t *collection, int (*open)(record_store_t *, const char *),
+                            const char *name)
+{
+    int result = open(collection, MOUNT_PATH);
+    if (!result) {
+        collection->vault_key = encrypted_volume ? vault_key : NULL;
+        result = recover_collection(collection, name);
+    }
+    return result;
+}
+
+static void mount_volume(const unsigned char *key)
 {
     transition(MOUNTING);
     const esp_vfs_fat_mount_config_t config = {
@@ -239,50 +293,35 @@ static void mount_volume(void)
 
     int result = media_guard(NULL);
     if (!result) {
-        result = store_open(&store, MOUNT_PATH);
+        result = unlock_volume(key);
     }
     if (!result) {
-        result = recover_collection(&store, "records");
+        result = open_and_recover(&store, store_open, "records");
     }
     if (!result) {
-        result = store_open_inbox(&inbox, MOUNT_PATH);
+        result = open_and_recover(&inbox, store_open_inbox, "inbox");
     }
     if (!result) {
-        result = recover_collection(&inbox, "inbox");
+        result = open_and_recover(&wiki, store_open_wiki, "wiki");
     }
     if (!result) {
-        result = store_open_wiki(&wiki, MOUNT_PATH);
-    }
-    if (!result) {
-        result = recover_collection(&wiki, "wiki");
-    }
-    if (!result) {
-        result = store_open_checkpoints(&checkpoints, MOUNT_PATH);
-    }
-    if (!result) {
-        result = recover_collection(&checkpoints, "checkpoints");
+        result = open_and_recover(&checkpoints, store_open_checkpoints, "checkpoints");
     }
     if (result) {
         ESP_LOGE(TAG, "Storage initialization failed: errno=%d", result);
-        unmount_volume();
-        transition(ERROR);
+        bool unmounted = unmount_volume();
+        transition(result == EACCES && unmounted ? LOCKED : ERROR);
         return;
     }
 
-    result = store_open_jobs(&keeper_jobs, MOUNT_PATH);
-    if (!result) {
-        result = recover_collection(&keeper_jobs, "jobs");
-    }
+    result = open_and_recover(&keeper_jobs, store_open_jobs, "jobs");
     keeper_ready = !result;
     keeper_cursor = 0;
     keeper_at = esp_timer_get_time() + KEEPER_INTERVAL_US;
     if (result) {
         ESP_LOGW(TAG, "BrainKeeper journal unavailable: errno=%d", result);
     }
-    result = store_open_cache(&cache, MOUNT_PATH);
-    if (!result) {
-        result = recover_collection(&cache, "cache");
-    }
+    result = open_and_recover(&cache, store_open_cache, "cache");
     cache_ready = !result;
 
     atomic_fetch_add(&generation, 1);
@@ -302,7 +341,7 @@ static void mount_device(uint8_t address)
         transition(ERROR);
         return;
     }
-    mount_volume();
+    mount_volume(NULL);
 }
 
 static int available_bytes(uint64_t *available, void *context)
@@ -845,6 +884,17 @@ static void run_request(request_t *request)
         printf("STATE %s\n", state_names[state]);
         return;
     }
+    if (request->command == STORAGE_UNLOCK) {
+        int error = state == LOCKED && device && !volume &&
+                    request->generation == atomic_load(&generation) ? request_guard(request) : EINVAL;
+        if (!error) {
+            mount_volume(request->unlock_key);
+            error = state == READY && encrypted_volume ? 0 : state == LOCKED ? EACCES : EIO;
+        }
+        *request->unlock_result = error;
+        xSemaphoreGive(request->completion);
+        return;
+    }
     if (request->command == STORAGE_CLIENT_GRANT || request->command == STORAGE_CLIENT_REVOKE) {
         update_client(request);
         return;
@@ -902,7 +952,7 @@ static void run_request(request_t *request)
             puts("ERR 500 volume cleanup required");
         } else {
             if (!volume) {
-                mount_volume();
+                mount_volume(NULL);
             }
             if (state == READY) {
                 puts("MOUNTED");
@@ -1058,6 +1108,7 @@ static void run_request(request_t *request)
     case STORAGE_STATUS:
     case STORAGE_ACCESS:
     case STORAGE_PROVIDER:
+    case STORAGE_UNLOCK:
         break;
     }
 
@@ -1203,6 +1254,14 @@ int usb_storage_access(storage_access_t *access)
         .access = access, .scope = access->scope,
     };
     return wait_for_storage(&request, &access->result);
+}
+
+int usb_storage_unlock(const unsigned char key[VAULT_KEY_SIZE])
+{
+    int result;
+    request_t request = {.command = STORAGE_UNLOCK, .generation = atomic_load(&generation),
+                         .unlock_key = key, .unlock_result = &result};
+    return wait_for_storage(&request, &result);
 }
 
 int usb_storage_provider(storage_provider_t *job)

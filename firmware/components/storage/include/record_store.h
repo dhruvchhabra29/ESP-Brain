@@ -17,6 +17,10 @@ typedef struct {
     unsigned char scratch[STORE_NOTE_LIMIT];
     unsigned char provenance[STORE_PROVENANCE_LIMIT];
     int has_provenance;
+#ifdef ESP_PLATFORM
+    const char *collection;
+    const unsigned char *vault_key;
+#endif
 } record_store_t;
 
 typedef struct {

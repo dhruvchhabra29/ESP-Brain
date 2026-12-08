@@ -11,6 +11,7 @@
 
 #if defined(ESP_PLATFORM)
 #include "mbedtls/sha256.h"
+#include "vault_encryption.h"
 #elif defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
 #else
@@ -67,6 +68,10 @@ static int open_collection(record_store_t *store, const char *trusted_mount,
                            const char *collection, int has_provenance)
 {
     store->has_provenance = has_provenance;
+#ifdef ESP_PLATFORM
+    store->collection = collection;
+    store->vault_key = NULL;
+#endif
     int written = snprintf(store->records, sizeof(store->records),
                            "%s/esp-brain/%s", trusted_mount, collection);
     if (written < 0 || (size_t)written >= sizeof(store->records)) {
@@ -156,6 +161,49 @@ static int write_file(const char *path, const void *data, size_t size)
     return error;
 }
 
+static int record_file(record_store_t *store, const char *path, const char *id, const char *name,
+                       void *data, size_t capacity, size_t *size, int write)
+{
+#ifdef ESP_PLATFORM
+    if (store->vault_key) {
+        char label[128];
+        int length = snprintf(label, sizeof(label), "%s/%s/%s", store->collection, id, name);
+        if (length < 0 || (size_t)length >= sizeof(label)) {
+            return EINVAL;
+        }
+        size_t sealed_capacity = capacity + VAULT_FILE_OVERHEAD;
+        unsigned char *sealed = malloc(sealed_capacity);
+        if (!sealed) {
+            return ENOMEM;
+        }
+        int result;
+        if (write) {
+            result = vault_encrypt(store->vault_key, label, data, capacity, sealed);
+            if (!result) {
+                result = write_file(path, sealed, sealed_capacity);
+            }
+        } else {
+            size_t sealed_size;
+            result = read_file(path, sealed, sealed_capacity, &sealed_size);
+            if (!result) {
+                result = vault_decrypt(store->vault_key, label, sealed, sealed_size, data);
+                if (!result) {
+                    *size = sealed_size - VAULT_FILE_OVERHEAD;
+                }
+            }
+        }
+        vault_wipe(sealed, sealed_capacity);
+        free(sealed);
+        return result;
+    }
+#else
+    (void)store;
+    (void)id;
+    (void)name;
+#endif
+    return write ? write_file(path, data, capacity) : read_file(path, data, capacity, size);
+}
+
 static size_t render_manifest(const store_record_t *record, char out[MANIFEST_LIMIT])
 {
     if (record->provenance_size) {
@@ -197,7 +245,7 @@ static int verify_header(record_store_t *store, const char *id, int pending, sto
 
     snprintf(path, sizeof(path), "%s/manifest.json", directory);
     size_t manifest_size;
-    int error = read_file(path, manifest, sizeof(manifest) - 1, &manifest_size);
+    int error = record_file(store, path, id, "manifest.json", manifest, sizeof(manifest) - 1, &manifest_size, 0);
     if (error) {
         return error == ENOENT || error == EFBIG ? EILSEQ : error;
     }
@@ -229,8 +277,8 @@ static int verify_header(record_store_t *store, const char *id, int pending, sto
     record->provenance_sha256[0] = 0;
     if (store->has_provenance) {
         snprintf(path, sizeof(path), "%s/provenance.json", directory);
-        error = read_file(path, store->provenance, sizeof(store->provenance),
-                          &record->provenance_size);
+        error = record_file(store, path, id, "provenance.json", store->provenance,
+                            sizeof(store->provenance), &record->provenance_size, 0);
         if (error == ENOENT || error == EFBIG || (!error && !record->provenance_size)) {
             return EILSEQ;
         }
@@ -254,7 +302,7 @@ static int verify_body(record_store_t *store, int pending, const store_record_t 
     record_path(store, record->id, pending, directory);
     snprintf(path, sizeof(path), "%s/note.md", directory);
     size_t size;
-    int error = read_file(path, store->scratch, sizeof(store->scratch), &size);
+    int error = record_file(store, path, record->id, "note.md", store->scratch, sizeof(store->scratch), &size, 0);
     if (error == ENOENT || error == EFBIG || (!error && size != record->size)) {
         return EILSEQ;
     }
@@ -383,7 +431,7 @@ int store_save_bundle(record_store_t *store, const char *id, const store_payload
         size_t manifest_size = render_manifest(&expected, manifest);
         error = check_guard(guard, context);
         if (!error) {
-            error = write_file(path, manifest, manifest_size);
+            error = record_file(store, path, id, "manifest.json", manifest, manifest_size, NULL, 1);
         }
         if (error) {
             return error;
@@ -391,7 +439,7 @@ int store_save_bundle(record_store_t *store, const char *id, const store_payload
         snprintf(path, sizeof(path), "%s/note.md", directory);
         error = check_guard(guard, context);
         if (!error) {
-            error = write_file(path, payload->note, payload->size);
+            error = record_file(store, path, id, "note.md", (void *)payload->note, payload->size, NULL, 1);
         }
         if (error) {
             return error;
@@ -400,7 +448,8 @@ int store_save_bundle(record_store_t *store, const char *id, const store_payload
             snprintf(path, sizeof(path), "%s/provenance.json", directory);
             error = check_guard(guard, context);
             if (!error) {
-                error = write_file(path, payload->provenance, payload->provenance_size);
+                error = record_file(store, path, id, "provenance.json",
+                                    (void *)payload->provenance, payload->provenance_size, NULL, 1);
             }
             if (error) {
                 return error;

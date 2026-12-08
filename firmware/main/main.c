@@ -443,6 +443,15 @@ static void submit_line(char *line)
     } else if (strcmp(line, "nim-stop-retries") == 0) {
         puts(nim_bench_stop_retries() ? "NIM retries stopping" : "NIM no automatic retries");
         return;
+    } else if (strcmp(line, "vault-unlock") == 0) {
+        unsigned char key[VAULT_KEY_SIZE];
+        if (read_frame(key, sizeof(key))) {
+            int unlock = usb_storage_unlock(key);
+            puts(unlock == 0 ? "VAULT unlocked" : unlock == EACCES ? "ERR 403 vault key rejected" :
+                 "ERR 503 encrypted vault unavailable");
+        }
+        vault_wipe(key, sizeof(key));
+        return;
     } else if (strncmp(line, "nim-live ", 9) == 0) {
         result = start_nim_probe(line + 9, NIM_PROBE);
     } else if (strcmp(line, "link-status") == 0) {
@@ -567,7 +576,7 @@ static void submit_line(char *line)
              "client-grant, client-revoke, client-find, client-read, client-meta, "
              "client-add, client-context, client-hybrid, client-vector, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
              "nim-schedule, nim-schedule-status, nim-schedule-clear, nim-uplink, nim-stop-retries, "
-             "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, "
+             "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, vault-unlock, "
              "link-start, link-store, link-resume, link-forget, link-check, link-peers, link-stop, link-status, metrics");
         return;
     }
@@ -610,6 +619,7 @@ void app_main(void)
              (used >= 9 && memcmp(line, "nim-live ", 9) == 0) ||
              (used >= 13 && memcmp(line, "nim-schedule ", 13) == 0) ||
              (used >= 11 && memcmp(line, "nim-uplink ", 11) == 0) ||
+             (used == 12 && memcmp(line, "vault-unlock", 12) == 0) ||
              (used >= 11 && (memcmp(line, "link-start ", 11) == 0 ||
                              memcmp(line, "link-store ", 11) == 0 ||
                              memcmp(line, "link-check ", 11) == 0)))) {

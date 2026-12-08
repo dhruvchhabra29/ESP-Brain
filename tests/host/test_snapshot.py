@@ -64,6 +64,28 @@ class SnapshotTest(unittest.TestCase):
             self.assertEqual((restored_record / "provenance.json").read_bytes(), provenance)
             self.assertEqual((restored_record / "manifest.json").read_bytes(),
                              json.dumps(manifest, separators=(",", ":")).encode() + b"\n")
+            sealed_parent = base / "sealed"
+            sealed_parent.mkdir()
+            sealed = sealed_parent / "esp-brain"
+            vault_key = secrets.token_bytes(32)
+            self.assertEqual(snapshot.restore(encrypted, sealed, password, vault_key=vault_key), 1)
+            sealed_record = sealed / record.relative_to(original)
+            self.assertNotIn(body, (sealed_record / "note.md").read_bytes())
+            with self.assertRaisesRegex(ValueError, "require their vault key"):
+                snapshot.create(sealed, base / "missing-key.snapshot", password)
+            with self.assertRaisesRegex(ValueError, "authentication failed"):
+                snapshot.create(sealed, base / "wrong-vault-key.snapshot", password,
+                                vault_key=secrets.token_bytes(32))
+            repacked = base / "repacked.snapshot"
+            self.assertEqual(snapshot.create(sealed, repacked, password, vault_key=vault_key), 1)
+            repacked_parent = base / "repacked"
+            repacked_parent.mkdir()
+            repacked_vault = repacked_parent / "esp-brain"
+            self.assertEqual(snapshot.restore(repacked, repacked_vault, password), 1)
+            self.assertEqual((repacked_vault / record.relative_to(original) / "note.md").read_bytes(), body)
+            (sealed_record / "note.md").write_bytes((sealed_record / "provenance.json").read_bytes())
+            with self.assertRaisesRegex(ValueError, "authentication failed"):
+                snapshot.create(sealed, base / "substituted.snapshot", password, vault_key=vault_key)
             with self.assertRaisesRegex(ValueError, "requires a new"):
                 snapshot.restore(encrypted, target, password)
             (record / "manifest.json").write_text("[]")

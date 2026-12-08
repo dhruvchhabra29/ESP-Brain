@@ -1,4 +1,5 @@
 /ESP-Brain-Codex-Runbook/
+/.hermes/
 .DS_Store
 .env
 .env.*

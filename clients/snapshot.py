@@ -11,6 +11,7 @@ import shutil
 import stat
 import tempfile
 import zipfile
+from itertools import chain
 from pathlib import Path, PurePosixPath
 
 from cryptography.exceptions import InvalidTag
@@ -29,6 +30,9 @@ MAX_FILES = 24000
 FILE_LIMIT = 8192
 MANIFEST_LIMIT = 319
 PROVENANCE_LIMIT = 1024
+VAULT_MARKER = "vault.enc"
+VAULT_MARKER_TEXT = b"ESP Brain sealed vault v1"
+VAULT_OVERHEAD = 28
 ENTRY_LIMITS = {"manifest.json": MANIFEST_LIMIT, "note.md": FILE_LIMIT, "provenance.json": PROVENANCE_LIMIT}
 ALLOWED_COLLECTIONS = {
     ("v1", "records"),
@@ -118,10 +122,53 @@ def unique_fields(pairs):
     return result
 
 
-def create(root, destination, password):
+def seal(cipher, label, data):
+    nonce = secrets.token_bytes(12)
+    return nonce + cipher.encrypt(nonce, data, label.encode("ascii"))
+
+
+def unseal(cipher, label, data):
+    if len(data) < VAULT_OVERHEAD:
+        raise ValueError("Encrypted vault file is truncated")
+    try:
+        return cipher.decrypt(data[:12], data[12:], label.encode("ascii"))
+    except InvalidTag as error:
+        raise ValueError("Vault key or encrypted record authentication failed") from error
+
+
+def open_vault_key(path):
+    with path.open("rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode)
+                or os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+            raise ValueError("Use an owner-only vault key file")
+        key = handle.read(33)
+    if len(key) != 32:
+        raise ValueError("Vault key file must contain exactly 32 random bytes")
+    return key
+
+
+def read_vault_file(path, label, limit, cipher):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Unexpected file inside a vault record")
+    with path.open("rb") as handle:
+        data = handle.read(limit + (VAULT_OVERHEAD if cipher else 0) + 1)
+    if len(data) > limit + (VAULT_OVERHEAD if cipher else 0):
+        raise ValueError("Vault exceeds snapshot limits")
+    return unseal(cipher, label, data) if cipher else data
+
+
+def create(root, destination, password, *, vault_key=None):
     root = root.resolve()
     if root.name != "esp-brain" or not root.is_dir():
         raise ValueError("Select the esp-brain vault directory on an ejected filesystem")
+    marker = root / VAULT_MARKER
+    sealed = marker.exists() or marker.is_symlink()
+    if sealed != (vault_key is not None):
+        raise ValueError("Encrypted vaults require their vault key")
+    cipher = AESGCM(vault_key) if sealed else None
+    if cipher and read_vault_file(marker, VAULT_MARKER, len(VAULT_MARKER_TEXT), cipher) != VAULT_MARKER_TEXT:
+        raise ValueError("Encrypted vault marker is invalid")
     output = io.BytesIO()
     count = total = 0
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as bundle:
@@ -144,14 +191,12 @@ def create(root, destination, password):
                     if source.name in {".DS_Store"} or source.name.startswith("._"):
                         continue
                     name = source.relative_to(root).as_posix()
-                    if not valid_relative(name) or source.is_symlink() or not source.is_file():
+                    if not valid_relative(name):
                         raise ValueError("Unexpected file inside a vault record")
-                    with source.open("rb") as handle:
-                        file_limit = ENTRY_LIMITS[source.name]
-                        data = handle.read(file_limit + 1)
+                    data = read_vault_file(source, name, ENTRY_LIMITS[source.name], cipher)
                     count += 1
                     total += len(data)
-                    if len(data) > file_limit or count > MAX_FILES or total > LIMIT:
+                    if count > MAX_FILES or total > LIMIT:
                         raise ValueError("Vault exceeds snapshot limits")
                     bundle.writestr(name, data)
     data = output.getvalue()
@@ -198,7 +243,7 @@ def open_exclusive(path):
     return os.fdopen(fd, "wb")
 
 
-def restore(snapshot, destination, password):
+def restore(snapshot, destination, password, *, vault_key=None):
     if destination.name != "esp-brain" or destination.exists() or destination.is_symlink():
         raise ValueError("Restore requires a new esp-brain directory")
     with snapshot.open("rb") as handle:
@@ -211,17 +256,21 @@ def restore(snapshot, destination, password):
         data = AESGCM(key_for(password, salt)).decrypt(nonce, payload[overhead:], payload[:overhead])
     except InvalidTag as exc:
         raise ValueError("Snapshot authentication failed") from exc
+    cipher = AESGCM(vault_key) if vault_key is not None else None
     with zipfile.ZipFile(io.BytesIO(data)) as bundle:
         manifests = checked_records(bundle)
         # The temporary tree shares the destination filesystem. Rename publishes it as one directory.
         with tempfile.TemporaryDirectory(prefix=".esp-brain-restore-", dir=destination.parent) as temp:
             staging = Path(temp) / "esp-brain"
             staging.mkdir(mode=0o700)
-            for name in bundle.namelist():
+            files = ((name, manifests[name] if name in manifests else bundle.read(name)) for name in bundle.namelist())
+            if cipher:
+                files = chain(((VAULT_MARKER, VAULT_MARKER_TEXT),), files)
+            for name, content in files:
                 path = staging.joinpath(*PurePosixPath(name).parts)
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 with open_exclusive(path) as handle:
-                    handle.write(manifests[name] if name in manifests else bundle.read(name))
+                    handle.write(seal(cipher, name, content) if cipher else content)
                     handle.flush()
                     os.fsync(handle.fileno())
             if destination.exists() or destination.is_symlink():
@@ -235,17 +284,20 @@ def main():
     parser.add_argument("action", choices=["create", "restore"])
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--vault-key-file", type=Path,
+                        help="Read an encrypted vault for create, or restore into an encrypted vault")
     args = parser.parse_args()
     try:
         password = read_secret("Independent snapshot passphrase: ").encode()
         if len(password) < 16:
             parser.error("Use a passphrase of at least 16 bytes")
+        key = open_vault_key(args.vault_key_file) if args.vault_key_file else None
         if args.action == "create":
             if password != read_secret("Confirm passphrase: ").encode():
                 parser.error("Passphrases differ")
-            records = create(args.source, args.destination, password)
+            records = create(args.source, args.destination, password, vault_key=key)
         else:
-            records = restore(args.source, args.destination, password)
+            records = restore(args.source, args.destination, password, vault_key=key)
     except (ValueError, OSError, zipfile.BadZipFile) as error:
         parser.exit(1, f"Snapshot failed: {error}\n")
     print(f"{args.action}: verified {records} records")
