@@ -188,6 +188,8 @@ static void status_line(ai_result_t result, const ai_state_t *state)
            (unsigned long long)state->reported_tokens, (unsigned long long)state->retry_at);
 }
 
+static void probe_task(void *arg);
+
 void nim_bench_status(void)
 {
     ai_state_t state = {0};
@@ -581,6 +583,24 @@ static esp_err_t load_schedule(scheduled_report_t *ticket)
         return ESP_ERR_INVALID_STATE;
     }
     return result;
+}
+
+void auto_rearm_schedules(void)
+{
+    scheduled_report_t ticket;
+    esp_err_t error = load_schedule(&ticket);
+    if (error != ESP_OK) {
+        return;
+    }
+    if (ticket.phase != AI_IDLE && ticket.phase != AI_COMPLETE) {
+        atomic_store(&schedule_armed, true);
+        atomic_store(&retrying, true);
+        size_t request = PROBE_SCHEDULED * (NIM_PROVISION_LIMIT + 1) + 0;
+        if (xTaskCreate(probe_task, "nim_probe", 10240, (void *)(uintptr_t)request, 3, NULL) != pdPASS) {
+            atomic_store(&schedule_armed, false);
+            atomic_store(&retrying, false);
+        }
+    }
 }
 
 static ai_result_t store_or_match_schedule(const ai_config_t *config, const char *binding,

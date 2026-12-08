@@ -21,5 +21,7 @@ esp_err_t nim_bench_uplink_start(size_t size);
 void nim_bench_schedule_status(void);
 esp_err_t nim_bench_schedule_clear(void);
 
+void auto_rearm_schedules(void);
+
 esp_err_t nim_bench_hotspot_reserve(nim_station_acquire_t acquire, nim_station_release_t release);
 bool nim_bench_hotspot_release(void);

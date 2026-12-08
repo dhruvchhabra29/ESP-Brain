@@ -606,6 +606,8 @@ void app_main(void)
         ESP_LOGW("esp_brain", "Saved hotspot startup failed: %s", esp_err_to_name(error));
     }
 
+    auto_rearm_schedules();
+
     char line[400];
     size_t used = 0;
     bool overflow = false;
