@@ -93,75 +93,67 @@ text as evidence. Standalone contribution uses
 the reviewed REST workflow. See the client application's own instructions for
 registering a stdio server. [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 
-## Verified contributor tooling
+## Contributor tools
+
+Codex, Claude Code, ChatGPT import, and manual notes print a local preview by
+default. Review the selected content, then repeat the same command with
+`--send --client CLIENT --trust /path/to/device.pem` to submit it. The token
+prompt requires a private terminal. Repeating the same report produces the
+same request and source ID. Avoid putting private content in shell arguments
+or recording previews in shared logs. Use a private file for reviewed input.
 
 ### Codex
 
 ```bash
-# Interactive session report
-python -m clients.codex_integration --project my-project --topic storage --session-id session-1
-
-# Submit pre-prepared report
 python -m clients.codex_integration --project my-project --topic storage --report-file codex_report.json
-
-# Quick submit with inline fields
-python -m clients.codex_integration --project my-project --topic auth --title "Auth refactor" \
-  --facts "Switched to JWT" --decisions "Use RS256" --progress "Updated middleware" \
-  --next-steps "Add refresh tokens" --evidence "commit abc123"
 ```
 
 ### Claude Code
 
 ```bash
-# Interactive session report
-python -m clients.claude_integration --project my-project --topic storage --session-id session-1
-
-# Submit with Git repository context (advances cursor after acceptance)
-python -m clients.claude_integration --project my-project --topic auth --repository . --after abc123 --cursor-file cursor.json
-
-# Quick submit with inline fields
-python -m clients.claude_integration --project my-project --topic auth --title "Auth refactor" \
-  --facts "Switched to JWT" --decisions "Use RS256" --progress "Updated middleware" \
-  --next-steps "Add refresh tokens" --evidence "commit abc123"
+python -m clients.claude_integration --project my-project --topic storage --report-file claude_report.json
+python -m clients.claude_integration --project my-project --topic auth --repository . --cursor-file cursor.json
 ```
+
+Previewing leaves the Git cursor unchanged. The cursor advances only after the
+device returns the correct report digest and size. Pass `--after FULL_GIT_SHA`
+to seed a cursor. For preview after a saved cursor, specify the same client ID
+used when submitting.
 
 ### ChatGPT import
 
 ```bash
-# Import from ChatGPT export with interactive selection
-python -m clients.chatgpt_import --project my-project --topic research \
-  --export-file chatgpt_export.json --interactive
-
-# Import specific conversations by ID
-python -m clients.chatgpt_import --project my-project --topic research \
-  --export-file chatgpt_export.json --conversation-ids conv1 conv2
-
-# Preview report without submitting
-python -m clients.chatgpt_import --project my-project --topic research \
-  --export-file chatgpt_export.json --dry-run
+python -m clients.chatgpt_import --project my-project --topic research --export-file conversations.json --interactive
+python -m clients.chatgpt_import --project my-project --topic research --export-file conversations.json --conversation-ids conv1 conv2
 ```
+
+Use `--interactive` to select individual messages. An invalid selection stops
+the import. The parser accepts a conversation list or an object with a
+`conversations` list. Keep the JSON file under 64 MiB and select short excerpts
+that fit a report. User and assistant text is stored as reported evidence.
 
 ### Local models (Ollama, llama.cpp, vLLM)
 
+Create a draft with an already running local model server. The context must
+be UTF-8 and at most 16,000 bytes. Generation accepts loopback URLs and outputs
+JSON for review. Choose `--provider ollama`, `llamacpp` or `vllm` to match
+the server. Use `--base-url` if the server listens on a different local port.
+
 ```bash
-# Use Ollama to generate a report from context file
 python -m clients.local_model --project my-project --topic research \
-  --provider ollama --model llama3.1 --context-file context.txt
-
-# Use llama.cpp server
-python -m clients.local_model --project my-project --topic auth \
-  --provider llamacpp --model my-model --base-url http://localhost:8080 \
-  --context-file session_notes.txt
-
-# Preview without submitting
+  --generate --provider ollama --model my-installed-model --context-file context.txt > draft.json
 python -m clients.local_model --project my-project --topic research \
-  --provider ollama --model llama3.1 --context-file context.txt --dry-run
+  --report-file draft.json --send --client my-contributor --trust device.crt
 ```
+
+Review and edit `draft.json` before the second command. Preserve its source
+ID for retries of the same report. For a new report, omit its source ID to
+derive a fresh one from its content.
 
 ### Quick manual notes
 
 ```bash
-# Quick note from command line
+# Preview a synthetic note from command line
 python -m clients.note --project my-project --topic storage --title "Backup strategy" \
   --content "Fact: Daily snapshots at 2AM. Decision: Use incremental. Next: Test restore."
 
