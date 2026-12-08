@@ -5,7 +5,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 set --
 if [ "$(uname -s)" != Darwin ]; then
-    set -- -lcrypto
+    set -- -lcrypto -lm
 fi
 "${CC:-cc}" -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Werror \
     -I firmware/components/storage/include \
