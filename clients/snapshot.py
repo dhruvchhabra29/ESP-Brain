@@ -59,10 +59,14 @@ def checked_records(bundle):
             raise ValueError("Snapshot contains an invalid record path or size")
         paths.add(info.filename)
     manifests = {name for name in paths if name.endswith("/manifest.json")}
+    if not manifests:
+        raise ValueError("Vault has no committed records")
     expected = set()
     for manifest in manifests:
         directory = manifest.removesuffix("/manifest.json")
         doc = json.loads(bundle.read(manifest))
+        if not isinstance(doc, dict):
+            raise ValueError("Invalid vault manifest")
         version = doc.get("schema_version")
         if type(version) is not int or version not in (1, 2) or doc.get("id") != directory.split("/")[-1]:
             raise ValueError("Invalid vault manifest")
@@ -77,7 +81,9 @@ def checked_records(bundle):
             if name not in paths:
                 raise ValueError("Incomplete vault record")
             body = bundle.read(name)
-            if not body or doc.get(size_key) != len(body) or doc.get(hash_key) != hashlib.sha256(body).hexdigest():
+            size = doc.get(size_key)
+            if (not body or type(size) is not int or size != len(body)
+                    or doc.get(hash_key) != hashlib.sha256(body).hexdigest()):
                 raise ValueError("Vault record integrity failure")
             expected.add(name)
     if paths != expected:
@@ -123,16 +129,19 @@ def create(root, destination, password):
     data = output.getvalue()
     with zipfile.ZipFile(io.BytesIO(data)) as bundle:
         records = checked_records(bundle)
-    if not records:
-        raise ValueError("Vault has no committed records")
     salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
     prefix = MAGIC + salt + nonce
     encrypted = AESGCM(key_for(password, salt)).encrypt(nonce, data, prefix)
-    with open_exclusive(destination) as handle:
-        handle.write(prefix)
-        handle.write(encrypted)
-        handle.flush()
-        os.fsync(handle.fileno())
+    handle = open_exclusive(destination)
+    try:
+        with handle:
+            handle.write(prefix)
+            handle.write(encrypted)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        destination.unlink(missing_ok=True)
+        raise
     return records
 
 

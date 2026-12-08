@@ -30,7 +30,13 @@ class SnapshotTest(unittest.TestCase):
             (record / "manifest.json").write_text(json.dumps(manifest))
             encrypted = base / "synthetic.snapshot"
             password = secrets.token_bytes(32)
+            with patch("clients.snapshot.os.fsync", side_effect=OSError("simulated I/O failure")):
+                with self.assertRaisesRegex(OSError, "simulated"):
+                    snapshot.create(original, encrypted, password)
+            self.assertFalse(encrypted.exists())
             self.assertEqual(snapshot.create(original, encrypted, password), 1)
+            with self.assertRaises(FileExistsError):
+                snapshot.create(original, encrypted, password)
             self.assertNotIn(body, encrypted.read_bytes())
             restored = base / "restored"
             restored.mkdir()
@@ -52,6 +58,10 @@ class SnapshotTest(unittest.TestCase):
             self.assertEqual((target / record.relative_to(original) / "note.md").read_bytes(), body)
             with self.assertRaisesRegex(ValueError, "requires a new"):
                 snapshot.restore(encrypted, target, password)
+            (record / "manifest.json").write_text("[]")
+            with self.assertRaisesRegex(ValueError, "Invalid vault manifest"):
+                snapshot.create(original, base / "malformed.snapshot", password)
+            (record / "manifest.json").write_text(json.dumps(manifest))
             (record / "note.md").write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "integrity failure"):
                 snapshot.create(original, base / "corrupt.snapshot", password)
