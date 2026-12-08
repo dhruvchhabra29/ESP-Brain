@@ -19,6 +19,7 @@
 #include "esp_wifi_default.h"
 #include "lwip/sockets.h"
 #include "link_config.h"
+#include "link_station.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/x509_crt.h"
 #include "nim_bench.h"
@@ -27,6 +28,8 @@
 
 #define API_BODY_LIMIT (STORE_NOTE_LIMIT * 2 + 2048)
 #define LINK_RATE_INTERVAL_US 200000
+#define LINK_AP_IP UINT32_C(0xc0a80401)
+#define LINK_AP_MASK UINT32_C(0xffffff00)
 
 static httpd_handle_t server;
 static esp_netif_t *ap;
@@ -239,6 +242,35 @@ static int parse_request(storage_access_t *access, const cJSON *input, const cha
     return EINVAL;
 }
 
+static uint32_t ipv4_address(const struct sockaddr_storage *address)
+{
+    if (address->ss_family == AF_INET) {
+        return ntohl(((const struct sockaddr_in *)address)->sin_addr.s_addr);
+    }
+    if (address->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)address;
+        if (IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+            uint32_t ip;
+            memcpy(&ip, v6->sin6_addr.s6_addr + 12, sizeof(ip));
+            return ntohl(ip);
+        }
+    }
+    return 0;
+}
+
+static bool direct_link(httpd_req_t *request)
+{
+    struct sockaddr_storage local = {0}, peer = {0};
+    socklen_t local_size = sizeof(local), peer_size = sizeof(peer);
+    int socket = httpd_req_to_sockfd(request);
+    if (getsockname(socket, (struct sockaddr *)&local, &local_size) != 0 ||
+        getpeername(socket, (struct sockaddr *)&peer, &peer_size) != 0) {
+        return false;
+    }
+    const uint32_t remote = ipv4_address(&peer);
+    return ipv4_address(&local) == LINK_AP_IP && (remote & LINK_AP_MASK) == (LINK_AP_IP & LINK_AP_MASK);
+}
+
 static bool external_peer(httpd_req_t *request)
 {
     struct sockaddr_storage address = {0};
@@ -246,21 +278,9 @@ static bool external_peer(httpd_req_t *request)
     if (getpeername(httpd_req_to_sockfd(request), (struct sockaddr *)&address, &length) != 0) {
         return false;
     }
-    uint32_t ip;
-    if (address.ss_family == AF_INET) {
-        ip = ((const struct sockaddr_in *)&address)->sin_addr.s_addr;
-    } else if (address.ss_family == AF_INET6) {
-        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)&address;
-        if (!IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
-            return false;
-        }
-        memcpy(&ip, v6->sin6_addr.s6_addr + 12, sizeof(ip));
-    } else {
-        return false;
-    }
     // The private AP is 192.168.4.1/24. Exclude its own loopback traffic.
-    ip = ntohl(ip);
-    return (ip & UINT32_C(0xffffff00)) == UINT32_C(0xc0a80400) && (ip & 255u) >= 2 && (ip & 255u) <= 254;
+    const uint32_t ip = ipv4_address(&address);
+    return (ip & LINK_AP_MASK) == (LINK_AP_IP & LINK_AP_MASK) && (ip & 255u) >= 2 && (ip & 255u) <= 254;
 }
 
 static void count_peer_result(httpd_req_t *request, access_operation_t operation, int error)
@@ -278,6 +298,9 @@ static void count_peer_result(httpd_req_t *request, access_operation_t operation
 static esp_err_t api_request(httpd_req_t *request)
 {
     response_headers(request);
+    if (!direct_link(request)) {
+        return fail(request, ENOENT);
+    }
     const int64_t now = esp_timer_get_time();
     if (now < next_request) {
         httpd_resp_set_hdr(request, "Retry-After", "1");
@@ -346,6 +369,9 @@ static esp_err_t api_request(httpd_req_t *request)
 static esp_err_t asset(httpd_req_t *request)
 {
     response_headers(request);
+    if (!direct_link(request)) {
+        return fail(request, ENOENT);
+    }
     bool script = strcmp(request->uri, "/dashboard.js") == 0;
     httpd_resp_set_type(request, script ? "text/javascript" : "text/html");
     return httpd_resp_sendstr(request, script ? dashboard_js : dashboard_html);
@@ -422,6 +448,7 @@ static void stop_network(void)
         esp_wifi_stop();
         wifi_started = false;
     }
+    link_station_deinit();
     if (wifi_initialized) {
         esp_wifi_deinit();
         wifi_initialized = false;
@@ -468,27 +495,34 @@ void brain_link_peer_status(void)
            atomic_load(&peer_context), atomic_load(&peer_restore), atomic_load(&peer_denied));
 }
 
-esp_err_t brain_link_stop(void)
+static esp_err_t stop_server(void)
 {
-    if (!server) {
-        return ESP_ERR_INVALID_STATE;
-    }
     esp_err_t error = httpd_ssl_stop(server);
     if (error == ESP_OK) {
         server = NULL;
+    }
+    return error;
+}
+
+esp_err_t brain_link_stop(void)
+{
+    if (!server || !nim_bench_hotspot_release()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const esp_err_t error = stop_server();
+    if (error == ESP_OK) {
         stop_network();
         nim_bench_cancel();
+    } else {
+        nim_bench_hotspot_reserve(link_station_acquire, link_station_release);
     }
     return error;
 }
 
 esp_err_t brain_link_forget(void)
 {
-    esp_err_t result = link_config_forget();
-    if (result == ESP_OK && server) {
-        result = brain_link_stop();
-    }
-    return result;
+    esp_err_t result = server ? brain_link_stop() : ESP_OK;
+    return result == ESP_OK ? link_config_forget() : result;
 }
 
 esp_err_t brain_link_start_saved(char *frame)
@@ -558,9 +592,12 @@ esp_err_t brain_link_start(char *frame, size_t size, bool save)
         wipe((void *)key, strlen(key));
     }
     cJSON_Delete(root);
+    if (error == ESP_OK) {
+        error = nim_bench_hotspot_reserve(link_station_acquire, link_station_release);
+    }
     if (error != ESP_OK) {
-        if (server) {
-            brain_link_stop();
+        if (server && stop_server() != ESP_OK) {
+            nim_bench_hotspot_reserve(link_station_acquire, link_station_release);
         } else {
             stop_network();
             nim_bench_cancel();

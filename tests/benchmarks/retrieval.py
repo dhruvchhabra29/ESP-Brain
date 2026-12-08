@@ -90,7 +90,7 @@ def device(port):
             for mode, command, query in (
                 ("device_keyword", "client-context", keyword),
                 ("device_hybrid", "client-hybrid", "+".join(terms)),
-                ("device_vector", "client-vector", " ".join(terms)),
+                ("device_vector", "client-vector", "+".join(terms)),
             ):
                 started = time.perf_counter_ns()
                 send(port, f"{command} {user} {token} {project} {topic} {query} json 2048 current")

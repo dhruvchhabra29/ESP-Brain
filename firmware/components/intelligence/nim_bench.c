@@ -29,6 +29,7 @@
 #include "mbedtls/x509.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "record_store.h"
 #include "storage_provider.h"
 
 #if !defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE) || !defined(CONFIG_MBEDTLS_HAVE_TIME_DATE)
@@ -38,16 +39,26 @@
 #define NIM_NAMESPACE "brain_ai"
 #define NIM_STATE_KEY "probe_v1"
 #define NIM_JOB_KEY "report_v1"
+#define NIM_SCHEDULE_KEY "schedule_v1"
 #define NIM_CONNECT_MS 12000
 #define NIM_HTTP_MS 8000
 #define NIM_GOT_IP BIT0
 #define NIM_DISCONNECTED BIT1
 #define NIM_SCAN_LIMIT 24
 #define NIM_RETRY_WINDOW 120
+#define NIM_SCHEDULE_VERSION 1
+#define NIM_MAX_ARM_SECONDS 86400
+#define NIM_MIN_EPOCH UINT64_C(1735689600)
+#define NIM_MAX_EPOCH UINT64_C(4102444799)
 
 static char frame[NIM_PROVISION_LIMIT + 1];
-static atomic_bool busy;
+enum radio_owner { RADIO_FREE, RADIO_EXCLUSIVE, RADIO_HOTSPOT, RADIO_SHARED };
+enum probe_mode { PROBE_MANUAL, PROBE_SCHEDULED, PROBE_UPLINK };
+static atomic_uint radio_owner;
+static nim_station_acquire_t station_acquire;
+static nim_station_release_t station_release;
 static atomic_bool retrying, stop_retries;
+static atomic_bool schedule_armed;
 static ai_workspace_t workspace;
 
 // A probe without a source ID uses fixed synthetic evidence.
@@ -69,6 +80,15 @@ typedef struct {
     ai_state_t state;
     char binding[STORE_HASH_LENGTH + 1];
 } report_state_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t mock;
+    uint64_t not_before;
+    char binding[STORE_HASH_LENGTH + 1];
+    char settings[STORE_HASH_LENGTH + 1];
+    uint32_t phase;
+} scheduled_report_t;
 
 typedef struct {
     EventGroupHandle_t events;
@@ -102,6 +122,20 @@ static esp_err_t load_blob(const char *key, void *blob, size_t size)
     return error;
 }
 
+static esp_err_t save_blob(const char *key, const void *blob, size_t size)
+{
+    nvs_handle_t handle;
+    esp_err_t error = nvs_open(NIM_NAMESPACE, NVS_READWRITE, &handle);
+    if (error == ESP_OK) {
+        error = blob ? nvs_set_blob(handle, key, blob, size) : nvs_erase_key(handle, key);
+        if (error == ESP_OK) {
+            error = nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+    return error;
+}
+
 static esp_err_t load_state(ai_state_t *state)
 {
     esp_err_t error = load_blob(NIM_STATE_KEY, state, sizeof(*state));
@@ -115,22 +149,17 @@ static esp_err_t load_state(ai_state_t *state)
 static int save_state(const ai_state_t *state, void *context)
 {
     const bench_network_t *network = context;
-    nvs_handle_t handle;
-    esp_err_t error = nvs_open(NIM_NAMESPACE, NVS_READWRITE, &handle);
-    if (error == ESP_OK) {
-        if (network && network->job_binding) {
-            report_state_t job = {.state = *state};
-            strcpy(job.binding, network->job_binding);
-            error = nvs_set_blob(handle, NIM_JOB_KEY, &job, sizeof(job));
-        } else {
-            error = nvs_set_blob(handle, NIM_STATE_KEY, state, sizeof(*state));
-        }
-        if (error == ESP_OK) {
-            error = nvs_commit(handle);
-        }
-        nvs_close(handle);
+    if (network && network->job_binding) {
+        report_state_t job = {.state = *state};
+        strcpy(job.binding, network->job_binding);
+        return save_blob(NIM_JOB_KEY, &job, sizeof(job)) == ESP_OK ? 0 : -1;
     }
-    return error == ESP_OK ? 0 : -1;
+    return save_blob(NIM_STATE_KEY, state, sizeof(*state)) == ESP_OK ? 0 : -1;
+}
+
+static bool unfinished(const ai_state_t *state)
+{
+    return state->phase == AI_PENDING || state->phase == AI_IN_FLIGHT || state->phase == AI_RETRY;
 }
 
 static esp_err_t load_report_state(ai_state_t *state, const char *binding, bool *same_job)
@@ -148,8 +177,7 @@ static esp_err_t load_report_state(ai_state_t *state, const char *binding, bool 
     }
     *state = previous.state;
     *same_job = strcmp(binding, previous.binding) == 0;
-    bool pending = state->phase == AI_PENDING || state->phase == AI_RETRY || state->phase == AI_IN_FLIGHT;
-    return pending && !*same_job ? ESP_ERR_INVALID_ARG : ESP_OK;
+    return unfinished(state) && !*same_job ? ESP_ERR_INVALID_ARG : ESP_OK;
 }
 
 static void status_line(ai_result_t result, const ai_state_t *state)
@@ -347,6 +375,28 @@ static ai_result_t wifi_transport(const ai_config_t *config, const char *body,
 {
     const bench_network_t *network = context;
     int64_t started_at = esp_timer_get_time();
+    if (atomic_load(&radio_owner) == RADIO_SHARED) {
+        esp_err_t shared = station_acquire(network->ssid, network->password, network->scan);
+        const bool leased = shared == ESP_OK;
+        if (shared != ESP_OK) {
+            printf("NIM_DIAG wifi=driver esp=%d\n", shared);
+        } else {
+            if (network->scan) {
+                shared = scan_networks();
+            } else {
+                puts("NIM_DIAG wifi=connected");
+            }
+        }
+        ai_result_t result = shared != ESP_OK ? AI_NETWORK
+            : config ? https_exchange(config, body, size, reply) : AI_OK;
+        if (leased) {
+            station_release();
+        }
+        if (reply) {
+            reply->elapsed_seconds = (unsigned)((esp_timer_get_time() - started_at + 999999) / 1000000);
+        }
+        return result;
+    }
     esp_err_t error = esp_netif_init();
     if (error != ESP_OK && error != ESP_ERR_INVALID_STATE) {
         return AI_NETWORK;
@@ -465,6 +515,133 @@ static unsigned number_field(const cJSON *object, const char *name, unsigned fal
     return (unsigned)item->valuedouble;
 }
 
+static uint64_t read_epoch(const cJSON *item)
+{
+    if (!cJSON_IsNumber(item) || !(item->valuedouble >= NIM_MIN_EPOCH &&
+        item->valuedouble <= NIM_MAX_EPOCH) || (double)(uint64_t)item->valuedouble != item->valuedouble) {
+        return 0;
+    }
+    return (uint64_t)item->valuedouble;
+}
+
+static bool schedule_fields_valid(const cJSON *root)
+{
+    static const struct {
+        const char *name;
+        int type;
+    } allowed[] = {
+        {"source", cJSON_String}, {"source_hash", cJSON_String},
+        {"utc", cJSON_Number}, {"schedule_at", cJSON_Number},
+        {"arm", cJSON_True | cJSON_False}, {"mock_report", cJSON_True | cJSON_False},
+        {"key", cJSON_String}, {"ssid", cJSON_String}, {"wifi_password", cJSON_String},
+        {"endpoint", cJSON_String}, {"model", cJSON_String},
+        {"input_limit", cJSON_Number}, {"output_limit", cJSON_Number},
+        {"daily_requests", cJSON_Number}, {"daily_tokens", cJSON_Number},
+        {"disable_thinking", cJSON_True | cJSON_False},
+    };
+    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) > sizeof(allowed) / sizeof(allowed[0])) {
+        return false;
+    }
+    const cJSON *item;
+    cJSON_ArrayForEach(item, root) {
+        size_t i = 0;
+        while (i < sizeof(allowed) / sizeof(allowed[0]) && strcmp(item->string, allowed[i].name)) {
+            ++i;
+        }
+        if (i == sizeof(allowed) / sizeof(allowed[0]) || !(item->type & allowed[i].type) ||
+            cJSON_GetObjectItemCaseSensitive(root, item->string) != item) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool report_binding(const char *source, const char *hash, const ai_config_t *config,
+                           char binding[STORE_HASH_LENGTH + 1])
+{
+    if (!store_valid_id(source) || !guard_valid_hex(hash)) {
+        return false;
+    }
+    char tuple[416];
+    int length = snprintf(tuple, sizeof(tuple), "%s\n%s\n%s\n%s",
+                          source, hash, config->endpoint, config->model);
+    return length > 0 && (size_t)length < sizeof(tuple) && !store_sha256(tuple, (size_t)length, binding);
+}
+
+static esp_err_t load_schedule(scheduled_report_t *ticket)
+{
+    esp_err_t result = load_blob(NIM_SCHEDULE_KEY, ticket, sizeof(*ticket));
+    if (result == ESP_OK &&
+        (ticket->version != NIM_SCHEDULE_VERSION || ticket->mock > 1 ||
+         (ticket->phase != AI_IDLE && ticket->phase != AI_COMPLETE &&
+          ticket->phase != AI_PAUSED && ticket->phase != AI_FAILED) ||
+         ticket->not_before < NIM_MIN_EPOCH || ticket->not_before > NIM_MAX_EPOCH ||
+         ticket->binding[STORE_HASH_LENGTH] != 0 || !guard_valid_hex(ticket->binding) ||
+         ticket->settings[STORE_HASH_LENGTH] != 0 || !guard_valid_hex(ticket->settings))) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return result;
+}
+
+static ai_result_t store_or_match_schedule(const ai_config_t *config, const char *binding,
+                                           uint64_t not_before, bool mock, bool arm, bool staged)
+{
+    scheduled_report_t requested = {.version = NIM_SCHEDULE_VERSION, .mock = mock, .not_before = not_before};
+    strcpy(requested.binding, binding);
+    char policy[96];
+    int length = snprintf(policy, sizeof(policy), "%u:%u:%u:%u:%d",
+                          (unsigned)config->input_tokens, (unsigned)config->output_tokens,
+                          (unsigned)config->daily_requests, (unsigned)config->daily_tokens,
+                          config->disable_thinking);
+    if (!not_before || length < 0 || (size_t)length >= sizeof(policy) ||
+        store_sha256(policy, (size_t)length, requested.settings)) {
+        return AI_CONFIG;
+    }
+    scheduled_report_t stored;
+    esp_err_t error = load_schedule(&stored);
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        if (arm || staged) {
+            return AI_CONFIG;
+        }
+        return save_blob(NIM_SCHEDULE_KEY, &requested, sizeof(requested)) == ESP_OK ? AI_OK : AI_PERSIST;
+    }
+    if (error != ESP_OK) {
+        return AI_PERSIST;
+    }
+    return stored.mock == requested.mock && stored.not_before == requested.not_before &&
+           !strcmp(stored.binding, requested.binding) && !strcmp(stored.settings, requested.settings)
+        ? AI_OK : AI_CONFIG;
+}
+
+static esp_err_t save_schedule_outcome(ai_result_t result, const ai_state_t *state)
+{
+    uint32_t phase = AI_IDLE;
+    if (result == AI_OK || state->phase == AI_PAUSED || state->phase == AI_FAILED) {
+        phase = result == AI_OK ? AI_COMPLETE : state->phase;
+    }
+    if (phase == AI_IDLE) {
+        return ESP_OK;
+    }
+    scheduled_report_t ticket;
+    esp_err_t error = load_schedule(&ticket);
+    if (error == ESP_OK && ticket.phase != phase) {
+        ticket.phase = phase;
+        error = save_blob(NIM_SCHEDULE_KEY, &ticket, sizeof(ticket));
+    }
+    return error;
+}
+
+static uint64_t wait_until_armed_due(uint64_t now, uint64_t due)
+{
+    const int64_t started = esp_timer_get_time();
+    uint64_t current = now;
+    while (current < due && !atomic_load(&stop_retries)) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        current = now + (esp_timer_get_time() - started) / 1000000;
+    }
+    return atomic_load(&stop_retries) ? 0 : current;
+}
+
 static ai_result_t report_fixture(const ai_config_t *config, const char *request, size_t size,
                                   ai_reply_t *reply, void *context)
 {
@@ -549,8 +726,32 @@ static ai_result_t run_attempts(const ai_config_t *config, const ai_input_t *inp
     return result;
 }
 
-static void live_probe(size_t size)
+static ai_result_t check_uplink(const cJSON *root, bench_network_t *network, bool wifi)
 {
+    if (!cJSON_IsObject(root)) {
+        return AI_CONFIG;
+    }
+    int fields = cJSON_GetArraySize(root);
+    const cJSON *scan = cJSON_GetObjectItemCaseSensitive(root, "wifi_scan");
+    const cJSON *only = cJSON_GetObjectItemCaseSensitive(root, "wifi_only");
+    const cJSON *utc = cJSON_GetObjectItemCaseSensitive(root, "utc");
+    if (utc) {
+        if (!read_epoch(utc)) {
+            return AI_CONFIG;
+        }
+        --fields;
+    }
+    if (fields == 1 && cJSON_IsTrue(scan)) {
+        network->scan = true;
+    } else if (fields != 3 || !cJSON_IsTrue(only) || !wifi) {
+        return AI_CONFIG;
+    }
+    return wifi_transport(NULL, NULL, 0, NULL, network);
+}
+
+static void live_probe(size_t size, enum probe_mode mode)
+{
+    const bool scheduled = mode == PROBE_SCHEDULED;
     ai_state_t state = {0};
     cJSON *root = ai_parse_json(frame, size);
     wipe(frame, sizeof(frame));
@@ -558,39 +759,49 @@ static void live_probe(size_t size)
         .ssid = string_field(root, "ssid", NULL), .password = string_field(root, "wifi_password", NULL),
     };
     const char *source = string_field(root, "source", NULL), *hash = string_field(root, "source_hash", NULL);
-    bool mocked = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "mock_report"));
+    const char *provided_key = string_field(root, "key", NULL);
+    const cJSON *mock_field = cJSON_GetObjectItemCaseSensitive(root, "mock_report");
+    const cJSON *arm_field = cJSON_GetObjectItemCaseSensitive(root, "arm");
+    const bool mocked = cJSON_IsTrue(mock_field);
+    const bool arm = scheduled && cJSON_IsTrue(arm_field);
     const cJSON *retry_field = cJSON_GetObjectItemCaseSensitive(root, "retry");
-    const bool retry = cJSON_IsTrue(retry_field);
+    const bool retry = arm || cJSON_IsTrue(retry_field);
     const ai_config_t config = {
         .endpoint = string_field(root, "endpoint", BRAIN_NIM_ENDPOINT),
         .model = string_field(root, "model", BRAIN_NIM_MODEL),
-        .key = mocked ? "mock-report" : string_field(root, "key", NULL),
+        .key = mocked || (scheduled && !arm) ? "unused-key" : provided_key,
         .input_tokens = number_field(root, "input_limit", 1024),
         .output_tokens = number_field(root, "output_limit", 384),
         .daily_requests = number_field(root, "daily_requests", 5),
         .daily_tokens = number_field(root, "daily_tokens", 10000),
         .disable_thinking = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "disable_thinking")),
     };
-    const cJSON *epoch = cJSON_GetObjectItemCaseSensitive(root, "utc");
+    const uint64_t epoch = read_epoch(cJSON_GetObjectItemCaseSensitive(root, "utc"));
+    const uint64_t due = scheduled ? read_epoch(cJSON_GetObjectItemCaseSensitive(root, "schedule_at")) : 0;
     ai_result_t result = AI_CONFIG;
     bool wifi = network.ssid && strlen(network.ssid) > 0 &&
         strlen(network.ssid) <= 32 && network.password && strlen(network.password) >= 8 &&
         strlen(network.password) <= 63;
-    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "wifi_scan"))) {
+    if (mode == PROBE_UPLINK) {
+        result = check_uplink(root, &network, wifi);
+    } else if (!scheduled && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "wifi_scan"))) {
         if (!network.ssid && !network.password && !config.key && !source && !hash) {
             network.scan = true;
             result = wifi_transport(NULL, NULL, 0, NULL, &network);
         }
-    } else if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "wifi_only"))) {
+    } else if (!scheduled && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "wifi_only"))) {
         if (wifi && !config.key && !source && !hash) {
             result = wifi_transport(NULL, NULL, 0, NULL, &network);
         }
-    } else if (ai_config_valid(&config) && (mocked ? source != NULL : wifi) &&
-        (!retry_field || (cJSON_IsBool(retry_field) && (!retry || source))) && cJSON_IsNumber(epoch) &&
-        epoch->valuedouble >= 1735689600.0 && epoch->valuedouble <= 4102444799.0 &&
-        (double)(uint64_t)epoch->valuedouble == epoch->valuedouble) {
-        const struct timeval clock = {.tv_sec = (time_t)epoch->valuedouble};
-        if (mocked || settimeofday(&clock, NULL) == 0) {
+    } else if (ai_config_valid(&config) && epoch &&
+        (scheduled ? schedule_fields_valid(root) && due && (!arm || due <= epoch + NIM_MAX_ARM_SECONDS) &&
+             (!arm_field || cJSON_IsBool(arm_field)) && (!mock_field || cJSON_IsBool(mock_field)) &&
+             store_valid_id(source) && guard_valid_hex(hash) &&
+             (arm && !mocked ? wifi : !provided_key && !network.ssid && !network.password)
+         : (mocked ? source != NULL : wifi) &&
+             (!retry_field || (cJSON_IsBool(retry_field) && (!retry || source))))) {
+        const struct timeval clock = {.tv_sec = (time_t)epoch};
+        if (mocked || (scheduled && !arm) || settimeofday(&clock, NULL) == 0) {
             ai_input_t input = fixture;
             // Keep authorized evidence outside the adapter workspace, which the exchange reuses.
             char evidence[1601], binding[STORE_HASH_LENGTH + 1];
@@ -598,21 +809,17 @@ static void live_probe(size_t size)
                                        .evidence = evidence, .capacity = sizeof(evidence)};
             bool already_staged = false, same_job = false;
             result = AI_OK;
-            if (!mocked && source && hash) {
-                char tuple[416];
-                int length = snprintf(tuple, sizeof(tuple), "%s\n%s\n%s\n%s",
-                                      source, hash, config.endpoint, config.model);
-                if (length < 0 || (size_t)length >= sizeof(tuple) ||
-                    store_sha256(tuple, (size_t)length, binding)) {
+            if (scheduled || (!mocked && source && hash)) {
+                if (!report_binding(source, hash, &config, binding)) {
                     result = AI_CONFIG;
-                } else {
+                } else if (!mocked) {
                     job.binding = binding;
                     network.job_binding = binding;
                 }
             }
             if (result == AI_OK && (source || hash)) {
                 int storage = usb_storage_provider(&job);
-                if (storage == EALREADY && !mocked) {
+                if (storage == EALREADY && (!mocked || scheduled)) {
                     already_staged = true;
                 } else if (storage) {
                     result = storage == ENODEV || storage == EAGAIN ? AI_PERSIST : AI_CONFIG;
@@ -620,6 +827,31 @@ static void live_probe(size_t size)
                     input = (ai_input_t){source, evidence};
                 }
                 network.job = &job;
+            }
+            if (result == AI_OK && scheduled) {
+                result = store_or_match_schedule(&config, binding, due, mocked, arm, already_staged);
+            }
+            uint64_t attempt_time = epoch;
+            if (result == AI_OK && scheduled) {
+                printf("NIM_SCHEDULE %s due_utc=%llu\n", arm ? "armed" : "stored", (unsigned long long)due);
+                if (!arm) {
+                    goto report_done;
+                }
+                atomic_store(&schedule_armed, true);
+                atomic_store(&retrying, true);
+                attempt_time = wait_until_armed_due(epoch, due);
+                if (!attempt_time) {
+                    result = AI_WAIT;
+                } else {
+                    unsigned generation = job.generation;
+                    int storage = usb_storage_provider(&job);
+                    already_staged = false;
+                    if (storage == EALREADY && job.generation == generation) {
+                        already_staged = true;
+                    } else if (storage || generation != job.generation) {
+                        result = AI_PERSIST;
+                    }
+                }
             }
             if (result == AI_OK && mocked) {
                 state.version = BRAIN_AI_STATE_VERSION;
@@ -631,31 +863,43 @@ static void live_probe(size_t size)
             } else if (result == AI_OK && load_state(&state) != ESP_OK) {
                 result = AI_PERSIST;
             }
-            if (result == AI_OK && (uint64_t)clock.tv_sec / 86400 < state.utc_day) {
+            if (result == AI_OK && attempt_time / 86400 < state.utc_day) {
                 result = AI_CONFIG;
             }
             ai_persist_t persist = mocked ? ephemeral_state : save_state;
             if (result == AI_OK && already_staged) {
-                if (!same_job) {
+                if (mocked) {
+                    state.phase = AI_COMPLETE;
+                } else if (!same_job) {
                     result = AI_CONFIG;
                 } else if (state.phase != AI_COMPLETE) {
                     result = ai_finish_recovered(&state, persist, &network);
                 }
             } else if (result == AI_OK) {
-                if (state.phase != AI_PENDING && state.phase != AI_RETRY && state.phase != AI_IN_FLIGHT) {
+                if (!unfinished(&state)) {
                     result = ai_start(&state, persist, &network);
                 }
                 if (result == AI_OK) {
                     atomic_store(&retrying, retry);
-                    result = run_attempts(&config, &input, (uint64_t)clock.tv_sec, &state, &network, mocked, retry);
-                    atomic_store(&retrying, false);
+                    if (!atomic_load(&stop_retries)) {
+                        result = run_attempts(&config, &input, attempt_time, &state, &network, mocked, retry);
+                    } else {
+                        result = AI_WAIT;
+                    }
                 }
             }
+            if (scheduled && arm && atomic_load(&schedule_armed) &&
+                save_schedule_outcome(result, &state) != ESP_OK) {
+                result = AI_PERSIST;
+            }
+report_done:
+            atomic_store(&retrying, false);
+            atomic_store(&schedule_armed, false);
             wipe(evidence, sizeof(evidence));
         }
     }
-    if (config.key && !mocked) {
-        wipe((void *)config.key, strlen(config.key));
+    if (provided_key) {
+        wipe((void *)provided_key, strlen(provided_key));
     }
     if (network.password) {
         wipe((void *)network.password, strlen(network.password));
@@ -667,31 +911,61 @@ static void live_probe(size_t size)
 
 static void probe_task(void *arg)
 {
-    size_t size = (size_t)(uintptr_t)arg;
+    const size_t request = (size_t)(uintptr_t)arg;
+    const enum probe_mode mode = request / (NIM_PROVISION_LIMIT + 1);
+    const size_t size = request % (NIM_PROVISION_LIMIT + 1);
     int64_t started = esp_timer_get_time();
     if (size) {
-        live_probe(size);
+        live_probe(size, mode);
     } else {
         puts(ai_mock_check(&workspace) ? "NIM_MOCK passed" : "NIM_MOCK failed");
         wipe(&workspace, sizeof(workspace));
     }
-    printf("NIM_HEAP minimum_internal=%zu free_internal=%zu elapsed_ms=%lld\n",
-           heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-           heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-           (long long)((esp_timer_get_time() - started) / 1000));
+    const size_t minimum = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t available = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const long long elapsed = (long long)((esp_timer_get_time() - started) / 1000);
     nim_bench_cancel();
+    printf("NIM_HEAP minimum_internal=%zu free_internal=%zu elapsed_ms=%lld\n",
+           minimum, available, elapsed);
     vTaskDelete(NULL);
 }
 
 char *nim_bench_reserve(void)
 {
-    return atomic_exchange(&busy, true) ? NULL : frame;
+    unsigned expected = RADIO_FREE;
+    return atomic_compare_exchange_strong(&radio_owner, &expected, RADIO_EXCLUSIVE) ? frame : NULL;
+}
+
+char *nim_bench_reserve_shared(void)
+{
+    if (nim_bench_reserve()) {
+        return frame;
+    }
+    unsigned expected = RADIO_HOTSPOT;
+    return atomic_compare_exchange_strong(&radio_owner, &expected, RADIO_SHARED) ? frame : NULL;
 }
 
 void nim_bench_cancel(void)
 {
     wipe(frame, sizeof(frame));
-    atomic_store(&busy, false);
+    atomic_store(&radio_owner, atomic_load(&radio_owner) == RADIO_SHARED ? RADIO_HOTSPOT : RADIO_FREE);
+}
+
+esp_err_t nim_bench_hotspot_reserve(nim_station_acquire_t acquire, nim_station_release_t release)
+{
+    if (atomic_load(&radio_owner) != RADIO_EXCLUSIVE || !acquire || !release) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    station_acquire = acquire;
+    station_release = release;
+    atomic_store(&radio_owner, RADIO_HOTSPOT);
+    return ESP_OK;
+}
+
+bool nim_bench_hotspot_release(void)
+{
+    unsigned expected = RADIO_HOTSPOT;
+    return atomic_compare_exchange_strong(&radio_owner, &expected, RADIO_EXCLUSIVE);
 }
 
 bool nim_bench_stop_retries(void)
@@ -703,7 +977,7 @@ bool nim_bench_stop_retries(void)
     return true;
 }
 
-esp_err_t nim_bench_start(size_t size, int live)
+static esp_err_t start_probe(size_t size, bool live, enum probe_mode mode)
 {
     if ((live && (!size || size > NIM_PROVISION_LIMIT)) || (!live && size)) {
         nim_bench_cancel();
@@ -711,9 +985,70 @@ esp_err_t nim_bench_start(size_t size, int live)
     }
     frame[size] = 0;
     atomic_store(&stop_retries, false);
-    if (xTaskCreate(probe_task, "nim_probe", 10240, (void *)(uintptr_t)size, 3, NULL) != pdPASS) {
+    size_t request = mode * (NIM_PROVISION_LIMIT + 1) + size;
+    if (xTaskCreate(probe_task, "nim_probe", 10240, (void *)(uintptr_t)request, 3, NULL) != pdPASS) {
         nim_bench_cancel();
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+esp_err_t nim_bench_start(size_t size, int live)
+{
+    return start_probe(size, live, PROBE_MANUAL);
+}
+
+esp_err_t nim_bench_schedule_start(size_t size)
+{
+    return start_probe(size, true, PROBE_SCHEDULED);
+}
+
+esp_err_t nim_bench_uplink_start(size_t size)
+{
+    return start_probe(size, true, PROBE_UPLINK);
+}
+
+void nim_bench_schedule_status(void)
+{
+    scheduled_report_t ticket;
+    esp_err_t error = load_schedule(&ticket);
+    if (error == ESP_OK) {
+        const char *state = ticket.phase == AI_COMPLETE ? "complete" : ticket.phase == AI_PAUSED ? "paused" :
+                            ticket.phase == AI_FAILED ? "failed" : "queued";
+        printf("NIM_SCHEDULE %s due_utc=%llu\n", atomic_load(&schedule_armed) ? "armed" : state,
+               (unsigned long long)ticket.not_before);
+    } else if (error == ESP_ERR_NVS_NOT_FOUND) {
+        puts("NIM_SCHEDULE empty");
+    } else {
+        puts("ERR 503 schedule unavailable");
+    }
+}
+
+esp_err_t nim_bench_schedule_clear(void)
+{
+    if (!nim_bench_reserve_shared()) {
+        return ESP_ERR_TIMEOUT;
+    }
+    scheduled_report_t ticket;
+    esp_err_t error = load_schedule(&ticket);
+    if (error == ESP_OK && !ticket.mock) {
+        ai_state_t state;
+        bool same = false;
+        esp_err_t attempt = load_report_state(&state, ticket.binding, &same);
+        if (attempt != ESP_OK && attempt != ESP_ERR_INVALID_ARG) {
+            error = attempt;
+        } else if (same && unfinished(&state)) {
+            // Keep daily usage when relinquishing the interrupted job.
+            state.phase = AI_FAILED;
+            state.last_result = AI_WAIT;
+            state.retry_at = 0;
+            bench_network_t network = {.job_binding = ticket.binding};
+            error = save_state(&state, &network) ? ESP_FAIL : ESP_OK;
+        }
+    }
+    if (error == ESP_OK) {
+        error = save_blob(NIM_SCHEDULE_KEY, NULL, 0);
+    }
+    nim_bench_cancel();
+    return error == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : error;
 }

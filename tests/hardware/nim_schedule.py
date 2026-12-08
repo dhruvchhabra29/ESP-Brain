@@ -54,7 +54,9 @@ def self_test(port):
     ticket = {"source": report, "source_hash": hashlib.sha256(body).hexdigest(),
               "schedule_at": due, "mock_report": True}
     try:
-        if schedule(port, ticket)[0] != b"ok":
+        if schedule(port, {**ticket, "arm": True}) != (b"config", 0):
+            raise RuntimeError("An unqueued schedule accepted inference")
+        if schedule(port, ticket) != (b"ok", 0):
             raise RuntimeError("The durable schedule was rejected")
         send(port, "eject")
         expect(port, b"EJECTED safe to remove")
@@ -63,10 +65,10 @@ def self_test(port):
         if ticket_status(port) != f"NIM_SCHEDULE queued due_utc={due}".encode():
             raise RuntimeError("The exact schedule did not survive reboot")
         wrong = {**ticket, "source_hash": "0" * 64, "arm": True}
-        if schedule(port, wrong)[0] == b"ok":
+        if schedule(port, wrong) != (b"config", 0):
             raise RuntimeError("The scheduler accepted different evidence")
         wrong = {**ticket, "input_limit": 4096, "arm": True}
-        if schedule(port, wrong)[0] == b"ok":
+        if schedule(port, wrong) != (b"config", 0):
             raise RuntimeError("The scheduler accepted different inference settings")
         outcome, attempts = schedule(port, {**ticket, "arm": True}, timeout=200)
         if outcome != b"ok" or attempts != 2:
@@ -77,6 +79,11 @@ def self_test(port):
         draft = response(port, f"KEEPER_REVIEW {report}".encode())
         if b"Synthetic provider proposal" not in draft:
             raise RuntimeError("The scheduled proposal was not staged for review")
+        if schedule(port, {**ticket, "arm": True}) != (b"ok", 0):
+            raise RuntimeError("A completed schedule performed another attempt")
+        clear(port)
+        if ticket_status(port) != b"NIM_SCHEDULE empty":
+            raise RuntimeError("Clearing the schedule did not remove the ticket")
     finally:
         if ticket_status(port) != b"NIM_SCHEDULE empty":
             clear(port)

@@ -19,6 +19,8 @@
 static bool input_desynchronized;
 static char link_frame[LINK_FRAME_LIMIT + 1];
 
+typedef enum { NIM_PROBE, NIM_SCHEDULE, NIM_UPLINK } nim_command_t;
+
 static bool number(const char *text, unsigned long limit, unsigned long *value)
 {
     if (!text || !text[0] || strspn(text, "0123456789") != strlen(text) || strlen(text) > 10) {
@@ -94,13 +96,13 @@ static bool read_frame(void *data, size_t size)
     return true;
 }
 
-static esp_err_t start_nim_probe(const char *size_text)
+static esp_err_t start_nim_probe(const char *size_text, nim_command_t command)
 {
     unsigned long size = 0;
     if (size_text && (!number(size_text, NIM_PROVISION_LIMIT, &size) || !size)) {
         return ESP_ERR_INVALID_ARG;
     }
-    char *frame = nim_bench_reserve();
+    char *frame = command == NIM_PROBE ? nim_bench_reserve() : nim_bench_reserve_shared();
     if (!frame) {
         return ESP_ERR_TIMEOUT;
     }
@@ -108,7 +110,12 @@ static esp_err_t start_nim_probe(const char *size_text)
         nim_bench_cancel();
         return ESP_OK;
     }
-    return nim_bench_start(size, size_text != NULL);
+    switch (command) {
+    case NIM_SCHEDULE: return nim_bench_schedule_start(size);
+    case NIM_UPLINK: return nim_bench_uplink_start(size);
+    case NIM_PROBE: return nim_bench_start(size, size_text != NULL);
+    }
+    return ESP_ERR_INVALID_ARG;
 }
 
 static esp_err_t upload_report(char *line)
@@ -273,7 +280,8 @@ static esp_err_t submit_context(char *line)
     char *cursor;
     const char *command = strtok_r(line, " ", &cursor);
     bool hybrid = strcmp(command, "client-hybrid") == 0;
-    bool compile = hybrid || strcmp(command, "client-context") == 0;
+    bool vector = strcmp(command, "client-vector") == 0;
+    bool compile = hybrid || vector || strcmp(command, "client-context") == 0;
     bool restore = strcmp(command, "client-restore") == 0;
     const char *name = strtok_r(NULL, " ", &cursor);
     const char *token = strtok_r(NULL, " ", &cursor);
@@ -318,20 +326,26 @@ static esp_err_t submit_context(char *line)
     scope.json = strcmp(format, "json") == 0;
     scope.history = strcmp(mode, "history") == 0;
     scope.hybrid = hybrid;
+    scope.vector = vector;
     if (keyword[0] == '@') {
-        if (hybrid || !store_valid_id(keyword + 1)) {
+        if (hybrid || vector || !store_valid_id(keyword + 1)) {
             return ESP_ERR_INVALID_ARG;
         }
         scope.exact_source = 1;
         ++keyword;
     }
-    if (hybrid) {
+    if (hybrid || vector) {
         for (char *at = keyword; *at; ++at) {
             if (*at == '+') {
                 *at = ' ';
             }
         }
-        if (!context_valid_hybrid_query(keyword)) {
+        if (hybrid && !context_valid_hybrid_query(keyword)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    if (vector) {
+        if (!context_valid_vector_query(keyword)) {
             return ESP_ERR_INVALID_ARG;
         }
     }
@@ -413,12 +427,24 @@ static void submit_line(char *line)
                heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), usb_storage_stack_free());
         return;
     } else if (strcmp(line, "nim-mock") == 0) {
-        result = start_nim_probe(NULL);
+        result = start_nim_probe(NULL, NIM_PROBE);
+    } else if (strcmp(line, "nim-schedule-status") == 0) {
+        nim_bench_schedule_status();
+        return;
+    } else if (strcmp(line, "nim-schedule-clear") == 0) {
+        result = nim_bench_schedule_clear();
+        if (result == ESP_OK) {
+            puts("NIM schedule cleared");
+        }
+    } else if (strncmp(line, "nim-schedule ", 13) == 0) {
+        result = start_nim_probe(line + 13, NIM_SCHEDULE);
+    } else if (strncmp(line, "nim-uplink ", 11) == 0) {
+        result = start_nim_probe(line + 11, NIM_UPLINK);
     } else if (strcmp(line, "nim-stop-retries") == 0) {
         puts(nim_bench_stop_retries() ? "NIM retries stopping" : "NIM no automatic retries");
         return;
     } else if (strncmp(line, "nim-live ", 9) == 0) {
-        result = start_nim_probe(line + 9);
+        result = start_nim_probe(line + 9, NIM_PROBE);
     } else if (strcmp(line, "link-status") == 0) {
         puts(brain_link_running() ? LINK_ACTIVE : "LINK inactive");
         return;
@@ -486,6 +512,7 @@ static void submit_line(char *line)
     } else if (strcmp(line, "mount") == 0) {
         result = usb_storage_submit(STORAGE_MOUNT, NULL, 0);
     } else if (strncmp(line, "client-context ", 15) == 0 || strncmp(line, "client-hybrid ", 14) == 0 ||
+               strncmp(line, "client-vector ", 14) == 0 ||
                strncmp(line, "client-checkpoint ", 18) == 0 || strncmp(line, "client-restore ", 15) == 0) {
         result = submit_context(line);
     } else if (strncmp(line, "inbox-add ", 10) == 0 || strncmp(line, "wiki-add ", 9) == 0 ||
@@ -538,7 +565,8 @@ static void submit_line(char *line)
              "inbox-demo, inbox-add, inbox-read, inbox-meta, inbox-find, inbox-duplicate, "
              "vault-find, vault-index, wiki-add, wiki-head, wiki-read, wiki-meta, "
              "client-grant, client-revoke, client-find, client-read, client-meta, "
-             "client-add, client-context, client-hybrid, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, nim-stop-retries, "
+             "client-add, client-context, client-hybrid, client-vector, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
+             "nim-schedule, nim-schedule-status, nim-schedule-clear, nim-uplink, nim-stop-retries, "
              "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, "
              "link-start, link-store, link-resume, link-forget, link-check, link-peers, link-stop, link-status, metrics");
         return;
@@ -580,6 +608,8 @@ void app_main(void)
              (used >= 11 && memcmp(line, "client-add ", 11) == 0) ||
              (used >= 10 && memcmp(line, "cache-add ", 10) == 0) ||
              (used >= 9 && memcmp(line, "nim-live ", 9) == 0) ||
+             (used >= 13 && memcmp(line, "nim-schedule ", 13) == 0) ||
+             (used >= 11 && memcmp(line, "nim-uplink ", 11) == 0) ||
              (used >= 11 && (memcmp(line, "link-start ", 11) == 0 ||
                              memcmp(line, "link-store ", 11) == 0 ||
                              memcmp(line, "link-check ", 11) == 0)))) {
