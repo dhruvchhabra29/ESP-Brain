@@ -499,8 +499,24 @@ Add `--retry` to `nim_probe.py --live --source ID --source-hash SHA256` to let
 that authorized report retry transient failures within a two-minute window.
 Use `nim-stop-retries` over UART to stop further automatic attempts. After a
 power cycle, reauthorize the same report with private provisioning to resume
-its saved backoff. Automatic selection of new reports still needs the
-always-on scheduler and portable internet connection.
+its saved backoff.
+
+The [owner scheduling tool](tests/hardware/nim_schedule.py) can save one
+authorized synthetic report and its earliest execution time across reboot.
+With the drive mounted, queue and arm the same inbox ID, SHA-256, and due UTC
+time in Unix seconds:
+
+```sh
+python tests/hardware/nim_schedule.py --port PORT queue SOURCE_ID SHA256 DUE_UTC
+python tests/hardware/nim_schedule.py --port PORT arm SOURCE_ID SHA256 DUE_UTC
+```
+
+The tool checks the uplink before prompting privately for the provider key.
+The ESP32 retains credentials in RAM and runs the armed report when due.
+After reboot, arm the saved ticket again. Use `status` to inspect it and
+`clear` to release the slot after processing. The device still stages a
+proposal for owner review. Unattended rearming after boot and automatic
+selection of new reports remain release work.
 
 For a complete live bench check, run
 `python tests/hardware/nim_live_workflow.py --port PORT` from a private
@@ -543,8 +559,11 @@ no external assets. Start the hotspot on the physical UART with a dedicated
 server certificate for `192.168.4.1` and a private key kept outside Git. Use
 an EC key to fit the 4096-byte provisioning frame. Use a trusted owner-issued
 certificate and verify its hostname or IP. A temporary hotspot stops on reset
-or with `--stop`. BrainLink and the M4 Wi-Fi probe share the radio, so stop the
-hotspot before running the probe. [ESP-IDF HTTPS server](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/protocols/esp_https_server.html)
+or with `--stop`. The regular M4 probe uses the radio exclusively. The
+scheduled report and uplink preflight can use an owner-provisioned upstream
+Wi-Fi network while the hotspot runs. Both interfaces share the same 2.4 GHz
+channel, so hotspot clients may reconnect when the upstream channel changes.
+The dashboard accepts requests on the direct hotspot. [ESP-IDF HTTPS server](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/protocols/esp_https_server.html)
 
 ```bash
 python -m pip install -r clients/requirements.txt

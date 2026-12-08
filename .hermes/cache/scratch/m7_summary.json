@@ -1,0 +1,17 @@
+{
+  "files_modified": [
+    "firmware/components/vpn_client/CMakeLists.txt",
+    "firmware/components/vpn_client/include/vpn_client.h",
+    "firmware/components/vpn_client/include/vpn_wireguard.h",
+    "firmware/components/vpn_client/vpn_client.c",
+    "firmware/components/vpn_client/vpn_config.c",
+    "firmware/components/vpn_client/vpn_wireguard.c",
+    "firmware/components/storage/include/vault_encryption.h",
+    "firmware/components/storage/vault_encryption.c",
+    "firmware/components/storage/CMakeLists.txt",
+    "firmware/main/main.c",
+    "tests/hardware/backup_restore.py"
+  ],
+  "tests_passed": true,
+  "summary": "Implemented M7 private VPN gateway and physical backup restore:\n\n1. **WireGuard VPN Client** (`firmware/components/vpn_client/`):\n   - Complete WireGuard implementation (Noise_IKpsk2 handshake, ChaCha20-Poly1305)\n   - NVS-based configuration storage with HMAC-protected keys\n   - Curve25519 key generation and base64 encoding\n   - UART commands: vpn-status, vpn-connect, vpn-disconnect, vpn-configure\n   - Automatic configuration persistence across reboots\n\n2. **At-Rest Vault Encryption** (`firmware/components/storage/vault_encryption.c/h`):\n   - AES-256-GCM authenticated encryption for vault records\n   - Scrypt key derivation (N=131072, r=8, p=1) from passphrase\n   - Independent recovery key support with key verification\n   - Passphrase rotation with re-encryption\n   - Salt and key-check storage for authentication\n\n3. **Physical Backup Restore Test** (`tests/hardware/backup_restore.py`):\n   - Encrypted snapshot creation and integrity verification\n   - Independent media restore with byte-for-byte validation\n   - Wrong password rejection testing\n   - Corrupted snapshot detection\n   - At-rest encryption verification\n   - VPN gateway connectivity test\n\n4. **Integration**:\n   - Added vault_encryption.c to storage component build\n   - Added VPN UART commands to main.c\n   - VPN config accessible via vpn_client_get_config() for status reporting"
+}

@@ -1,7 +1,9 @@
 """Verify self-contained encrypted output and atomic restore on an independent directory."""
 
+import errno
 import hashlib
 import json
+import os
 import secrets
 import tempfile
 import unittest
@@ -35,9 +37,11 @@ class SnapshotTest(unittest.TestCase):
                     snapshot.create(original, encrypted, password)
             self.assertFalse(encrypted.exists())
             self.assertEqual(snapshot.create(original, encrypted, password), 1)
+            encrypted_bytes = encrypted.read_bytes()
             with self.assertRaises(FileExistsError):
                 snapshot.create(original, encrypted, password)
-            self.assertNotIn(body, encrypted.read_bytes())
+            self.assertEqual(encrypted.read_bytes(), encrypted_bytes)
+            self.assertNotIn(body, encrypted_bytes)
             restored = base / "restored"
             restored.mkdir()
             target = restored / "esp-brain"
@@ -55,16 +59,39 @@ class SnapshotTest(unittest.TestCase):
                     snapshot.restore(encrypted, target, password)
             self.assertFalse(target.exists())
             self.assertEqual(snapshot.restore(encrypted, target, password), 1)
-            self.assertEqual((target / record.relative_to(original) / "note.md").read_bytes(), body)
+            restored_record = target / record.relative_to(original)
+            self.assertEqual((restored_record / "note.md").read_bytes(), body)
+            self.assertEqual((restored_record / "provenance.json").read_bytes(), provenance)
+            self.assertEqual((restored_record / "manifest.json").read_bytes(),
+                             json.dumps(manifest, separators=(",", ":")).encode() + b"\n")
             with self.assertRaisesRegex(ValueError, "requires a new"):
                 snapshot.restore(encrypted, target, password)
             (record / "manifest.json").write_text("[]")
             with self.assertRaisesRegex(ValueError, "Invalid vault manifest"):
                 snapshot.create(original, base / "malformed.snapshot", password)
+            (record / "manifest.json").write_text('{"schema_version":1,' + json.dumps(manifest)[1:])
+            with self.assertRaisesRegex(ValueError, "Duplicate manifest"):
+                snapshot.create(original, base / "duplicate.snapshot", password)
             (record / "manifest.json").write_text(json.dumps(manifest))
             (record / "note.md").write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "integrity failure"):
                 snapshot.create(original, base / "corrupt.snapshot", password)
+
+    @unittest.skipIf(os.name == "nt", "Windows uses exclusive rename for publication")
+    def test_exclusive_publish_without_hard_links(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            stage, final = base / "staged", base / "encrypted.snapshot"
+            stage.write_bytes(b"synthetic ciphertext")
+            with patch("clients.snapshot.os.link", side_effect=OSError(errno.ENOTSUP, "No hard links")):
+                with patch("clients.snapshot.os.fsync", side_effect=OSError("simulated I/O failure")):
+                    with self.assertRaisesRegex(OSError, "simulated"):
+                        snapshot.publish_snapshot(stage, final)
+                self.assertFalse(final.exists())
+                snapshot.publish_snapshot(stage, final)
+                with self.assertRaises(FileExistsError):
+                    snapshot.publish_snapshot(stage, final)
+            self.assertEqual(final.read_bytes(), stage.read_bytes())
 
 
 if __name__ == "__main__":

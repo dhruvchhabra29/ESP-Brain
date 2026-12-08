@@ -1,11 +1,13 @@
 """Create and verify encrypted snapshots of a quiescent ESP Brain FAT32 vault."""
 
 import argparse
+import errno
 import hashlib
 import io
 import json
 import os
 import secrets
+import shutil
 import stat
 import tempfile
 import zipfile
@@ -25,6 +27,9 @@ MAGIC = b"ESPBRAIN-SNAPSHOT-1\n"
 LIMIT = 64 * 1024 * 1024
 MAX_FILES = 24000
 FILE_LIMIT = 8192
+MANIFEST_LIMIT = 319
+PROVENANCE_LIMIT = 1024
+ENTRY_LIMITS = {"manifest.json": MANIFEST_LIMIT, "note.md": FILE_LIMIT, "provenance.json": PROVENANCE_LIMIT}
 ALLOWED_COLLECTIONS = {
     ("v1", "records"),
     ("v2", "raw", "inbox"),
@@ -58,17 +63,20 @@ def checked_records(bundle):
         raise ValueError("Snapshot exceeds vault limits")
     paths = set()
     for info in infos:
-        if (not valid_relative(info.filename) or info.filename in paths or info.file_size > FILE_LIMIT
-                or info.is_dir() or stat.S_ISLNK(info.external_attr >> 16)):
+        kind = stat.S_IFMT(info.external_attr >> 16)
+        if (not valid_relative(info.filename) or info.filename in paths or info.is_dir()
+                or kind not in (0, stat.S_IFREG) or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or info.file_size > ENTRY_LIMITS[PurePosixPath(info.filename).name]):
             raise ValueError("Snapshot contains an invalid record path or size")
         paths.add(info.filename)
     manifests = {name for name in paths if name.endswith("/manifest.json")}
     if not manifests:
         raise ValueError("Vault has no committed records")
     expected = set()
+    canonical = {}
     for manifest in manifests:
         directory = manifest.removesuffix("/manifest.json")
-        doc = json.loads(bundle.read(manifest))
+        doc = json.loads(bundle.read(manifest), object_pairs_hook=unique_fields)
         if not isinstance(doc, dict):
             raise ValueError("Invalid vault manifest")
         version = doc.get("schema_version")
@@ -76,6 +84,7 @@ def checked_records(bundle):
             raise ValueError("Invalid vault manifest")
         if directory.startswith(("v1/", "v2/jobs/")) != (version == 1):
             raise ValueError("Manifest version disagrees with its collection")
+        fields = {"schema_version": version, "id": doc["id"]}
         files = [("note.md", "size", "sha256")]
         if version == 2:
             files.append(("provenance.json", "provenance_size", "provenance_sha256"))
@@ -86,13 +95,27 @@ def checked_records(bundle):
                 raise ValueError("Incomplete vault record")
             body = bundle.read(name)
             size = doc.get(size_key)
-            if (not body or type(size) is not int or size != len(body)
-                    or doc.get(hash_key) != hashlib.sha256(body).hexdigest()):
+            digest = hashlib.sha256(body).hexdigest()
+            if not body or type(size) is not int or size != len(body) or doc.get(hash_key) != digest:
                 raise ValueError("Vault record integrity failure")
+            fields.update({size_key: size, hash_key: digest})
             expected.add(name)
+        if doc.keys() != fields.keys():
+            raise ValueError("Invalid vault manifest fields")
+        # The firmware requires its exact compact JSON spelling and trailing newline.
+        canonical[manifest] = json.dumps(fields, separators=(",", ":")).encode() + b"\n"
     if paths != expected:
         raise ValueError("Snapshot contains an orphaned file")
-    return len(manifests)
+    return canonical
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate manifest field")
+        result[key] = value
+    return result
 
 
 def create(root, destination, password):
@@ -124,29 +147,50 @@ def create(root, destination, password):
                     if not valid_relative(name) or source.is_symlink() or not source.is_file():
                         raise ValueError("Unexpected file inside a vault record")
                     with source.open("rb") as handle:
-                        data = handle.read(FILE_LIMIT + 1)
+                        file_limit = ENTRY_LIMITS[source.name]
+                        data = handle.read(file_limit + 1)
                     count += 1
                     total += len(data)
-                    if len(data) > FILE_LIMIT or count > MAX_FILES or total > LIMIT:
+                    if len(data) > file_limit or count > MAX_FILES or total > LIMIT:
                         raise ValueError("Vault exceeds snapshot limits")
                     bundle.writestr(name, data)
     data = output.getvalue()
     with zipfile.ZipFile(io.BytesIO(data)) as bundle:
-        records = checked_records(bundle)
+        records = len(checked_records(bundle))
     salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
     prefix = MAGIC + salt + nonce
     encrypted = AESGCM(key_for(password, salt)).encrypt(nonce, data, prefix)
-    handle = open_exclusive(destination)
-    try:
-        with handle:
+    with tempfile.TemporaryDirectory(prefix=".esp-brain-snapshot-", dir=destination.parent) as temporary:
+        staged = Path(temporary) / "snapshot"
+        with open_exclusive(staged) as handle:
             handle.write(prefix)
             handle.write(encrypted)
             handle.flush()
             os.fsync(handle.fileno())
-    except OSError:
-        destination.unlink(missing_ok=True)
-        raise
+        publish_snapshot(staged, destination)
     return records
+
+
+def publish_snapshot(staged, destination):
+    if os.name == "nt":
+        # Windows rename refuses an existing destination.
+        staged.rename(destination)
+        return
+    try:
+        os.link(staged, destination)
+    except OSError as error:
+        if error.errno not in {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}:
+            raise
+        # FAT32 and some network volumes have no hard links. Preserve exclusive creation.
+        handle = open_exclusive(destination)
+        try:
+            with handle, staged.open("rb") as source:
+                shutil.copyfileobj(source, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
 
 
 def open_exclusive(path):
@@ -168,7 +212,7 @@ def restore(snapshot, destination, password):
     except InvalidTag as exc:
         raise ValueError("Snapshot authentication failed") from exc
     with zipfile.ZipFile(io.BytesIO(data)) as bundle:
-        records = checked_records(bundle)
+        manifests = checked_records(bundle)
         # The temporary tree shares the destination filesystem. Rename publishes it as one directory.
         with tempfile.TemporaryDirectory(prefix=".esp-brain-restore-", dir=destination.parent) as temp:
             staging = Path(temp) / "esp-brain"
@@ -177,13 +221,13 @@ def restore(snapshot, destination, password):
                 path = staging.joinpath(*PurePosixPath(name).parts)
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 with open_exclusive(path) as handle:
-                    handle.write(bundle.read(name))
+                    handle.write(manifests[name] if name in manifests else bundle.read(name))
                     handle.flush()
                     os.fsync(handle.fileno())
             if destination.exists() or destination.is_symlink():
                 raise ValueError("Restore destination appeared during staging")
             staging.rename(destination)
-    return records
+    return len(manifests)
 
 
 def main():

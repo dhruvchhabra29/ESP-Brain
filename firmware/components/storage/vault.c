@@ -4,6 +4,16 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "brain_context.h"
+#include "brain_embedding.h"
+
+static int copy_sink(const void *data, size_t size, void *context)
+{
+    unsigned char *dest = context;
+    memcpy(dest, data, size);
+    return 0;
+}
+
 typedef struct {
     vault_index_t *index;
     const record_store_t *store;
@@ -311,4 +321,191 @@ int vault_wiki_evidence(record_store_t *inbox, const store_record_t *revision,
     }
     contribution_evidence_date(inbox->provenance, record.provenance_size, date);
     return store_inspect(inbox, source, &record);
+}
+
+typedef struct {
+    vector_index_t *index;
+    record_store_t *inbox;
+    embedding_model_t embed_model;
+    store_guard_t guard;
+    void *context;
+} vector_build_t;
+
+static int vector_build_guard(void *context)
+{
+    vector_build_t *build = context;
+    return build->guard ? build->guard(build->context) : 0;
+}
+
+static int vector_build_entry(const store_record_t *record, void *context)
+{
+    vector_build_t *build = context;
+    vector_index_t *index = build->index;
+
+    if (index->count >= VECTOR_INDEX_LIMIT) {
+        return ENOBUFS;
+    }
+
+    store_record_t full_record;
+    int error = store_inspect(build->inbox, record->id, &full_record);
+    if (error) {
+        return error;
+    }
+
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    error = vault_record_scope(build->inbox->provenance, full_record.provenance_size, project, topic);
+    if (error) {
+        return error;
+    }
+
+    uint8_t trigrams[EMBEDDING_TRIGRAM_BINS] = {0};
+    unsigned char body[STORE_NOTE_LIMIT];
+    store_record_t body_record;
+    error = store_inspect(build->inbox, record->id, &body_record);
+    if (error) {
+        return error;
+    }
+    error = store_read(build->inbox, record->id, &body_record, copy_sink, body);
+    if (error) {
+        return error;
+    }
+    context_features(body, body_record.size, trigrams);
+
+    vector_t embedding;
+    error = embedding_compute_trigrams(&build->embed_model, trigrams, &embedding);
+    if (error) {
+        return error;
+    }
+
+    return vector_index_add(index, record->id, record->sha256, &embedding);
+}
+
+int vault_vector_index_rebuild(vector_index_t *index, record_store_t *inbox,
+                               store_guard_t guard, void *context)
+{
+    if (!index || !inbox) {
+        return EINVAL;
+    }
+
+    index->count = 0;
+    index->partial = 0;
+    index->valid = 0;
+    index->space_version = VECTOR_SPACE_VERSION;
+    strncpy(index->space_id, VECTOR_SPACE_ID, sizeof(index->space_id) - 1);
+
+    embedding_model_t embed_model;
+    int error = embedding_model_init(&embed_model);
+    if (error) {
+        return error;
+    }
+
+    vector_build_t build = {index, inbox, embed_model, guard, context};
+
+    unsigned next = 0;
+    int more = 1;
+    do {
+        error = store_find_filtered(inbox, NULL, next, NULL, vector_build_entry,
+                                    vector_build_guard, &build, &next, &more);
+        if (error == ENOBUFS) {
+            index->partial = 1;
+            error = 0;
+            break;
+        }
+    } while (!error && more && next < VECTOR_INDEX_SCAN_LIMIT);
+
+    if (more) {
+        index->partial = 1;
+    }
+    index->valid = !error;
+    return error;
+}
+
+int vault_vector_index_duplicate(const vector_index_t *index, const char *id,
+                                 char duplicate[STORE_ID_LENGTH + 1])
+{
+    duplicate[0] = 0;
+    if (!index->valid || !store_valid_id(id)) {
+        return EINVAL;
+    }
+    if (!vector_space_compatible(index->space_version, index->space_id)) {
+        return EILSEQ;
+    }
+
+    const vector_index_entry_t *source = NULL;
+    for (unsigned i = 0; i < index->count; ++i) {
+        if (strcmp(index->entries[i].id, id) == 0) {
+            source = &index->entries[i];
+            break;
+        }
+    }
+    if (!source) {
+        return index->partial ? EAGAIN : ENOENT;
+    }
+
+    for (unsigned i = 0; i < index->count; ++i) {
+        const vector_index_entry_t *entry = &index->entries[i];
+        if (entry != source && strcmp(entry->hash, source->hash) == 0 &&
+            (!duplicate[0] || strcmp(entry->id, duplicate) < 0)) {
+            strcpy(duplicate, entry->id);
+        }
+    }
+    return !duplicate[0] && index->partial ? EAGAIN : 0;
+}
+
+int vault_vector_index_add(vector_index_t *index, record_store_t *inbox,
+                           const char *id, store_guard_t guard, void *context)
+{
+    (void)guard;
+    (void)context;
+    if (!index || !inbox || !id) {
+        return EINVAL;
+    }
+    if (!index->valid) {
+        return EAGAIN;
+    }
+    if (!vector_space_compatible(index->space_version, index->space_id)) {
+        return EILSEQ;
+    }
+    if (index->count >= VECTOR_INDEX_LIMIT) {
+        return ENOBUFS;
+    }
+
+    store_record_t record;
+    int error = store_inspect(inbox, id, &record);
+    if (error) {
+        return error;
+    }
+
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    error = vault_record_scope(inbox->provenance, record.provenance_size, project, topic);
+    if (error) {
+        return error;
+    }
+
+    uint8_t trigrams[EMBEDDING_TRIGRAM_BINS] = {0};
+    unsigned char body[STORE_NOTE_LIMIT];
+    store_record_t body_record;
+    error = store_inspect(inbox, id, &body_record);
+    if (error) {
+        return error;
+    }
+    error = store_read(inbox, id, &body_record, copy_sink, body);
+    if (error) {
+        return error;
+    }
+    context_features(body, body_record.size, trigrams);
+
+    embedding_model_t embed_model;
+    error = embedding_model_init(&embed_model);
+    if (error) {
+        return error;
+    }
+
+    vector_t embedding;
+    error = embedding_compute_trigrams(&embed_model, trigrams, &embedding);
+    if (error) {
+        return error;
+    }
+
+    return vector_index_add(index, id, record.sha256, &embedding);
 }

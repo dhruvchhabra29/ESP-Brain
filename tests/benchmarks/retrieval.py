@@ -52,13 +52,11 @@ def host_baselines(bodies):
     output = {"host_sqlite": [], "manual_usb_catalog": []}
     for keyword, terms, expected in QUERIES:
         started = time.perf_counter_ns()
-        # This indexes the same corpus and uses a multi-term BM25 query.
         rows = database.execute("select name, body from knowledge where knowledge match ? order by rank limit 6",
                                 (" OR ".join(terms),)).fetchall()
         output["host_sqlite"].append(((time.perf_counter_ns() - started) / 1e6,
                                       sum(len(body) for _, body in rows), [name for name, _ in rows], expected))
         started = time.perf_counter_ns()
-        # Approximate opening matching reports from a simple exported directory.
         files = [(name, body) for name, body in bodies.items() if keyword in body.lower()]
         output["manual_usb_catalog"].append(((time.perf_counter_ns() - started) / 1e6,
                                               sum(len(body) for _, body in files),
@@ -80,18 +78,19 @@ def device(port):
         identity = upload(port, f"inbox-add {project} {topic} fixture {run}-{name} - 2026-12-07 "
                           f"{len(data)} Synthetic {name}", data, b"INBOX")
         ids[identity] = name
-    # A stronger foreign match must remain invisible even in the wider scan.
     foreign = b"relay journal relay journal relay journal"
     forbidden = upload(port, f"inbox-add foreign-bench {topic} fixture {run} - 2026-12-07 "
                        f"{len(foreign)} Foreign", foreign, b"INBOX")
     digest = hashlib.sha256(token.encode()).hexdigest()
     send(port, f"client-grant {user} {project} read {digest}")
     expect(port, f"CLIENT_GRANTED {user}".encode())
-    observations = {"device_keyword": [], "device_hybrid": []}
+    observations = {"device_keyword": [], "device_hybrid": [], "device_vector": []}
     try:
         for keyword, terms, expected in QUERIES:
             for mode, command, query in (
-                ("device_keyword", "client-context", keyword), ("device_hybrid", "client-hybrid", "+".join(terms)),
+                ("device_keyword", "client-context", keyword),
+                ("device_hybrid", "client-hybrid", "+".join(terms)),
+                ("device_vector", "client-vector", " ".join(terms)),
             ):
                 started = time.perf_counter_ns()
                 send(port, f"{command} {user} {token} {project} {topic} {query} json 2048 current")

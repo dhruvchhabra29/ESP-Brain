@@ -18,6 +18,7 @@ HEAP = rb"NIM_HEAP minimum_internal=[0-9]+ free_internal=[0-9]+ elapsed_ms=[0-9]
 DIAGNOSTIC = (rb"NIM_DIAG (?:wifi=(?:connected|timeout|disconnected reason=[0-9]+|driver esp=[0-9]+)"
               rb"|http=[0-9]+|transport=https-(?:open|write|headers|read)(?: esp=-?[0-9]+ tls=-?[0-9]+ verify=-?[0-9]+)?)")
 RETRY = rb"NIM_RETRY next_utc=[0-9]+"
+SCHEDULE = rb"NIM_SCHEDULE (?:stored|armed) due_utc=[0-9]+"
 ACCESS_POINT = rb"NIM_AP ssid=((?:[0-9a-f]{2}){1,32}) rssi=(-?[0-9]+) channel=([0-9]+) auth=([0-9]+)"
 WIFI_SECURITY = {0: "Open", 1: "WEP", 2: "WPA", 3: "WPA2", 4: "WPA/WPA2", 5: "Enterprise",
                  6: "WPA3", 7: "WPA2/WPA3", 8: "WAPI", 9: "OWE", 10: "WPA3 Enterprise"}
@@ -31,7 +32,7 @@ def receive(port, pattern, timeout=15, access_points=None):
         match = re.fullmatch(pattern, line)
         if match:
             return match
-        if re.fullmatch(DIAGNOSTIC, line) or re.fullmatch(RETRY, line):
+        if re.fullmatch(DIAGNOSTIC, line) or re.fullmatch(RETRY, line) or re.fullmatch(SCHEDULE, line):
             print(line.decode("ascii"), flush=True)
         if access_points is not None:
             ap = re.fullmatch(ACCESS_POINT, line)
@@ -46,10 +47,10 @@ def receive(port, pattern, timeout=15, access_points=None):
     raise TimeoutError("The ESP32 did not finish the NIM probe in time")
 
 
-def submit(port, frame):
+def submit(port, frame, command="nim-live"):
     if len(frame) > 1024:
         raise ValueError("The provisioning data exceeds the 1024-byte serial limit")
-    send(port, f"nim-live {len(frame)}")
+    send(port, f"{command} {len(frame)}")
     expect(port, f"BODY {len(frame)}".encode())
     port.write(frame)
 
@@ -89,7 +90,10 @@ def private_prompt(prompt):
     # Abort on hosts without a terminal that can turn input echo off.
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
-        return getpass.getpass(prompt)
+        try:
+            return getpass.getpass(prompt)
+        except (EOFError, getpass.GetPassWarning):
+            raise ValueError("A private interactive terminal is required") from None
 
 
 def read_wifi():
@@ -100,12 +104,12 @@ def read_key():
     return private_prompt("Provider API key: ")
 
 
-def request_live(port, provisioning, access_points=None):
+def request_live(port, provisioning, access_points=None, *, command="nim-live"):
     provisioning["utc"] = int(time.time())
     frame = bytearray(json.dumps(provisioning, separators=(",", ":")), "ascii")
     try:
         port.reset_input_buffer()
-        submit(port, frame)
+        submit(port, frame, command)
     finally:
         frame[:] = bytes(len(frame))
     status = receive(port, STATUS, timeout=160 if provisioning.get("retry") else 35, access_points=access_points)
@@ -114,9 +118,10 @@ def request_live(port, provisioning, access_points=None):
     return status[1]
 
 
-def scan_wifi(port):
+def scan_wifi(port, command="nim-live"):
     found = []
-    if request_live(port, {"wifi_scan": True}, access_points=found) != b"ok":
+    options = {"command": command} if command != "nim-live" else {}
+    if request_live(port, {"wifi_scan": True}, access_points=found, **options) != b"ok":
         raise RuntimeError("The ESP32 Wi-Fi scan failed")
     # The driver returns strongest first. Group repeated broadcasts for the same name and security.
     unique = {}
@@ -125,8 +130,8 @@ def scan_wifi(port):
     return list(unique.values())
 
 
-def pick_wifi(port):
-    access_points = scan_wifi(port)
+def pick_wifi(port, command="nim-live"):
+    access_points = scan_wifi(port, command)
     print("\nNetworks found by the ESP32:", file=sys.stderr, flush=True)
     for i, (ssid, rssi, channel, auth) in enumerate(access_points, 1):
         label = WIFI_SECURITY.get(auth, f"security {auth}")

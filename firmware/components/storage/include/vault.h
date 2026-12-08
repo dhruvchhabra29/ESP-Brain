@@ -1,6 +1,7 @@
 #pragma once
 
 #include "contribution.h"
+#include "brain_vector.h"
 
 #define VAULT_INDEX_LIMIT 128
 #define VAULT_INDEX_SCAN_LIMIT 512
@@ -27,7 +28,7 @@ typedef struct {
 
 typedef struct {
     vault_page_t page;
-    const char *parent;  // NULL starts the page
+    const char *parent;
     const char *source_id;
     const void *body;
     size_t size;
@@ -44,12 +45,17 @@ int vault_wiki_head(record_store_t *wiki, const vault_page_t *page, const char *
                     store_guard_t guard, void *context,
                     char head[STORE_ID_LENGTH + 1], int *more);
 
-// Returns 1 for a current revision, 0 for a historical or unrecognized revision, or -errno.
 int vault_wiki_current(record_store_t *wiki, const char *project, const char *topic,
                        const char *revision, const unsigned char *metadata, size_t size);
 
-// Validate parent and raw-source references in a verified wiki provenance header.
 int vault_wiki_evidence(record_store_t *inbox, const store_record_t *revision,
                         const unsigned char *metadata, const char *project, const char *topic,
                         char source[STORE_ID_LENGTH + 1], char parent[STORE_ID_LENGTH + 1],
                         char date[11]);
+
+int vault_vector_index_rebuild(vector_index_t *index, record_store_t *inbox,
+                               store_guard_t guard, void *context);
+int vault_vector_index_duplicate(const vector_index_t *index, const char *id,
+                                 char duplicate[STORE_ID_LENGTH + 1]);
+int vault_vector_index_add(vector_index_t *index, record_store_t *inbox,
+                           const char *id, store_guard_t guard, void *context);

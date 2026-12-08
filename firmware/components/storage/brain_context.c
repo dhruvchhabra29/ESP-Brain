@@ -1,11 +1,14 @@
 #include "brain_context.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "contribution.h"
 #include "vault.h"
+#include "brain_vector.h"
+#include "brain_embedding.h"
 
 #define CONTEXT_SOURCES 6
 #define EXCERPT_LIMIT 160
@@ -20,6 +23,7 @@ typedef struct {
     char excerpt[EXCERPT_LIMIT + 1];
     unsigned score;
     int wiki;
+    int16_t vector_score;
 } candidate_t;
 
 typedef struct {
@@ -35,6 +39,11 @@ typedef struct {
     uint8_t trigrams[TRIGRAM_BINS];
     char terms[HYBRID_TERMS][CONTEXT_HYBRID_QUERY_LIMIT + 1];
     unsigned term_count;
+    embedding_model_t embed_model;
+    vector_t query_vector;
+    int has_query_vector;
+    vector_index_t *vector_index;
+    context_rank_mode_t effective_rank_mode;
 } scan_t;
 
 static int eligible(const store_record_t *record, const unsigned char *metadata,
@@ -102,6 +111,17 @@ int context_valid_hybrid_query(const char *query)
     return 1;
 }
 
+int context_valid_vector_query(const char *query)
+{
+    if (!query || !*query) {
+        return 0;
+    }
+    if (strnlen(query, EMBEDDING_MAX_INPUT + 1) > EMBEDDING_MAX_INPUT) {
+        return 0;
+    }
+    return 1;
+}
+
 static void features(const unsigned char *text, size_t size, uint8_t bins[TRIGRAM_BINS])
 {
     unsigned first = ' ', second = ' ';
@@ -157,7 +177,7 @@ static void extract(const unsigned char *body, size_t size, const char *keyword,
     }
     for (size_t i = 0; i < length; ++i) {
         unsigned char byte = body[start + i];
-        item->excerpt[i] = byte >= 32 && byte <= 126 ? (char)byte : byte < 32 ? ' ' : '?';
+        item->excerpt[i] = byte >= 32 && byte <= 126 ? (char)byte : byte < 32 ? '?' : '?';
     }
     item->excerpt[length] = 0;
 }
@@ -171,7 +191,7 @@ static int ranked_before(const candidate_t *left, const candidate_t *right)
     return chronological ? chronological > 0 : strcmp(left->id, right->id) < 0;
 }
 
-static unsigned hybrid_rank(const scan_t *scan, const unsigned char *body, size_t size, const char **excerpt)
+static unsigned hybrid_trigram_rank(const scan_t *scan, const unsigned char *body, size_t size, const char **excerpt)
 {
     unsigned lexical = 0;
     for (unsigned i = 0; i < scan->term_count; ++i) {
@@ -196,6 +216,31 @@ static unsigned hybrid_rank(const scan_t *scan, const unsigned char *body, size_
     return lexical || similarity >= 24 ? lexical + similarity : 0;
 }
 
+static int hybrid_vector_rank(scan_t *scan, const unsigned char *body, size_t size, candidate_t *entry)
+{
+    if (!scan->has_query_vector || !scan->vector_index) {
+        return 0;
+    }
+
+    uint8_t body_trigrams[TRIGRAM_BINS] = {0};
+    features(body, size, body_trigrams);
+
+    vector_t body_vector;
+    int error = embedding_compute_trigrams(&scan->embed_model, body_trigrams, &body_vector);
+    if (error) {
+        return 0;
+    }
+
+    int16_t similarity;
+    error = vector_cosine_similarity(&scan->query_vector, &body_vector, &similarity);
+    if (error || similarity < VECTOR_SIMILARITY_THRESHOLD) {
+        return 0;
+    }
+
+    entry->vector_score = similarity;
+    return 1;
+}
+
 static int collect_candidate(const store_record_t *record, void *context)
 {
     scan_t *scan = context;
@@ -203,14 +248,26 @@ static int collect_candidate(const store_record_t *record, void *context)
     strcpy(entry.id, record->id);
     strcpy(entry.hash, record->sha256);
     strcpy(entry.date, scan->date);
+    entry.vector_score = 0;
+
     const char *excerpt = scan->query->keyword;
-    if (scan->query->hybrid) {
-        unsigned score = hybrid_rank(scan, scan->collection->scratch, record->size, &excerpt);
+    unsigned score = 0;
+
+    if (scan->query->rank_mode == CONTEXT_RANK_HYBRID_TRIGRAM) {
+        score = hybrid_trigram_rank(scan, scan->collection->scratch, record->size, &excerpt);
         if (!score) {
             return 0;
         }
         extract(scan->collection->scratch, record->size, excerpt, &entry);
         entry.score = score * 2 + (unsigned)entry.wiki;
+    } else if (scan->query->rank_mode == CONTEXT_RANK_HYBRID_VECTOR) {
+        score = hybrid_trigram_rank(scan, scan->collection->scratch, record->size, &excerpt);
+        if (!score) {
+            return 0;
+        }
+        extract(scan->collection->scratch, record->size, excerpt, &entry);
+        entry.score = score * 2 + (unsigned)entry.wiki;
+        hybrid_vector_rank(scan, scan->collection->scratch, record->size, &entry);
     } else {
         extract(scan->collection->scratch, record->size, excerpt, &entry);
     }
@@ -265,11 +322,14 @@ static int scan_collection(scan_t *scan)
     int more = 1;
     for (unsigned page = 0; page < CONTEXT_SCAN_PAGES && more; ++page) {
         unsigned next;
-        int error = scan->query->hybrid
-            ? store_list_ids(scan->collection, offset, STORE_SEARCH_SCAN, context_candidate,
-                             scan_guard, scan, &next, &more)
-            : store_find_visible_page(scan->collection, scan->query->keyword, offset,
-                                      eligible, collect_candidate, scan_guard, scan, &next, &more);
+        int error;
+        if (scan->effective_rank_mode == CONTEXT_RANK_KEYWORD) {
+            error = store_find_visible_page(scan->collection, scan->query->keyword, offset,
+                                            eligible, collect_candidate, scan_guard, scan, &next, &more);
+        } else {
+            error = store_list_ids(scan->collection, offset, STORE_SEARCH_SCAN, context_candidate,
+                                   scan_guard, scan, &next, &more);
+        }
         if (error) {
             return error;
         }
@@ -289,6 +349,15 @@ static void escape_json(const char *text, char *output)
     *output = 0;
 }
 
+static const char *rank_mode_name(context_rank_mode_t mode)
+{
+    switch (mode) {
+        case CONTEXT_RANK_HYBRID_TRIGRAM: return "hybrid-trigram-v1";
+        case CONTEXT_RANK_HYBRID_VECTOR: return "hybrid-vector-v1";
+        default: return "keyword-v1";
+    }
+}
+
 static int render(const scan_t *scan, char *output, size_t *size)
 {
     const context_query_t *query = scan->query;
@@ -298,9 +367,10 @@ static int render(const scan_t *scan, char *output, size_t *size)
     if (query->json) {
         written = snprintf(output, limit + 1,
                           "{\"schema_version\":1,\"project\":\"%s\",\"mode\":\"%s\","
-                          "\"coverage\":\"%s\"%s,\"sources\":[", query->project, mode,
+                          "\"coverage\":\"%s\",\"ranking\":\"%s\",\"sources\":[",
+                          query->project, mode,
                           query->source_id ? "exact-inbox" : "bounded",
-                          query->hybrid ? ",\"ranking\":\"hybrid-trigram-v1\"" : "");
+                          rank_mode_name(scan->effective_rank_mode));
     } else {
         written = snprintf(output, limit + 1, "# Context for %s\n\nMode: %s. %s.\n",
                            query->project, mode, query->source_id ? "Exact inbox source" : "Bounded source scan");
@@ -353,16 +423,29 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
 {
     if (!query || !contribution_valid_identifier(query->project) ||
         (query->topic && !contribution_valid_identifier(query->topic)) ||
-        (query->source_id && (!store_valid_id(query->source_id) || query->keyword || query->hybrid)) ||
-        (query->hybrid ? !context_valid_hybrid_query(query->keyword) :
-                         (query->keyword && !store_valid_keyword(query->keyword))) ||
+        (query->source_id && (!store_valid_id(query->source_id) ||
+                              query->keyword || query->rank_mode != CONTEXT_RANK_KEYWORD)) ||
+        (query->rank_mode == CONTEXT_RANK_HYBRID_TRIGRAM && !context_valid_hybrid_query(query->keyword)) ||
+        (query->rank_mode == CONTEXT_RANK_HYBRID_VECTOR && !context_valid_vector_query(query->keyword)) ||
+        (query->rank_mode == CONTEXT_RANK_KEYWORD && query->keyword && !store_valid_keyword(query->keyword)) ||
         !contribution_valid_date(query->from_date) || !contribution_valid_date(query->to_date) ||
         (query->from_date && query->to_date && strcmp(query->from_date, query->to_date) > 0) ||
         query->budget < CONTEXT_MIN_BUDGET || query->budget > CONTEXT_MAX_BUDGET ||
         !output || capacity <= query->budget || !size) {
         return EINVAL;
     }
-    scan_t scan = {.query = query, .collection = inbox, .inbox = inbox, .guard = guard, .context = context};
+
+    scan_t scan = {
+        .query = query,
+        .collection = inbox,
+        .inbox = inbox,
+        .guard = guard,
+        .context = context,
+        .vector_index = NULL,
+        .has_query_vector = 0,
+        .effective_rank_mode = query->rank_mode
+    };
+
     if (query->source_id) {
         store_record_t entry = {0};
         strcpy(entry.id, query->source_id);
@@ -372,9 +455,36 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
         }
         return error ? error : scan.count ? render(&scan, output, size) : ENOENT;
     }
-    if (query->hybrid) {
+
+    context_rank_mode_t effective_rank_mode = query->rank_mode;
+
+    if (effective_rank_mode == CONTEXT_RANK_HYBRID_TRIGRAM) {
         parse_hybrid_terms(&scan);
+    } else if (effective_rank_mode == CONTEXT_RANK_HYBRID_VECTOR) {
+        parse_hybrid_terms(&scan);
+        embedding_model_init(&scan.embed_model);
+        if (!embedding_model_compatible(&scan.embed_model)) {
+            if (query->vector_fallback) {
+                effective_rank_mode = CONTEXT_RANK_HYBRID_TRIGRAM;
+            } else {
+                return EILSEQ;
+            }
+        } else {
+            int error = embedding_compute(&scan.embed_model, query->keyword, strlen(query->keyword), &scan.query_vector);
+            if (error) {
+                if (query->vector_fallback) {
+                    effective_rank_mode = CONTEXT_RANK_HYBRID_TRIGRAM;
+                } else {
+                    return error;
+                }
+            } else {
+                scan.has_query_vector = 1;
+            }
+        }
     }
+
+    scan.effective_rank_mode = effective_rank_mode;
+
     int error = scan_collection(&scan);
     if (error) {
         return error;
@@ -383,6 +493,11 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
     scan.wiki = 1;
     error = scan_collection(&scan);
     return error ? error : render(&scan, output, size);
+}
+
+void context_features(const unsigned char *text, size_t size, uint8_t bins[TRIGRAM_BINS])
+{
+    features(text, size, bins);
 }
 
 static int checkpoint_id(const char *project, const char *topic, const char *parent, char *id)

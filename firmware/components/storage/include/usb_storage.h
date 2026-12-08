@@ -59,6 +59,7 @@ typedef struct {
     int json;
     int history;
     int hybrid;
+    int vector;
     int exact_source;
     char from_date[11];
     char to_date[11];

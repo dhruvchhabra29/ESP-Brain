@@ -31,8 +31,13 @@ synthetic identities and must be discarded after each test.
    authorization, restart, evidence, expiry and scoped cache retrieval.
    The BrainKeeper fixture simulates one HTTP 503 and checks that a bounded
    retry stages a reviewable proposal before the attempt completes.
+   Run `nim_schedule.py --port PORT self-test` to verify that a scheduled
+   synthetic report survives reboot, respects its evidence digest, and
+   stages a proposal after a simulated provider outage.
 4. Run `hotspot_workflow.py` with the owner UART. Its synthetic certificate
    and grant test TLS and scoped requests on the board's own network stack.
+   Run it with `--shared-uplink` to check direct hotspot service and unchanged
+   inference counters around an upstream scan and failed association.
    Run `peer_hotspot.py --port PORT --output NEW_PRIVATE_DIRECTORY` to test a
    separate client over the saved Wi-Fi network. Use the private terminal for
    first-time passphrase setup and transfer only the generated zip to that client.

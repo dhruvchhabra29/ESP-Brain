@@ -90,3 +90,85 @@ The bridge pins its tools to one project. It exposes context compilation and
 search, and treats returned text as evidence. Standalone contribution uses
 the reviewed REST workflow. See the client application's own instructions for
 registering a stdio server. [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+
+## Verified contributor tooling
+
+### Codex
+
+```bash
+# Interactive session report
+python -m clients.codex_integration --project my-project --topic storage --session-id session-1
+
+# Submit pre-prepared report
+python -m clients.codex_integration --project my-project --topic storage --report-file codex_report.json
+
+# Quick submit with inline fields
+python -m clients.codex_integration --project my-project --topic auth --title "Auth refactor" \
+  --facts "Switched to JWT" --decisions "Use RS256" --progress "Updated middleware" \
+  --next-steps "Add refresh tokens" --evidence "commit abc123"
+```
+
+### Claude Code
+
+```bash
+# Interactive session report
+python -m clients.claude_integration --project my-project --topic storage --session-id session-1
+
+# Submit with Git repository context (advances cursor after acceptance)
+python -m clients.claude_integration --project my-project --topic auth --repository . --after abc123 --cursor-file cursor.json
+
+# Quick submit with inline fields
+python -m clients.claude_integration --project my-project --topic auth --title "Auth refactor" \
+  --facts "Switched to JWT" --decisions "Use RS256" --progress "Updated middleware" \
+  --next-steps "Add refresh tokens" --evidence "commit abc123"
+```
+
+### ChatGPT import
+
+```bash
+# Import from ChatGPT export with interactive selection
+python -m clients.chatgpt_import --project my-project --topic research \
+  --export-file chatgpt_export.json --interactive
+
+# Import specific conversations by ID
+python -m clients.chatgpt_import --project my-project --topic research \
+  --export-file chatgpt_export.json --conversation-ids conv1 conv2
+
+# Preview report without submitting
+python -m clients.chatgpt_import --project my-project --topic research \
+  --export-file chatgpt_export.json --dry-run
+```
+
+### Local models (Ollama, llama.cpp, vLLM)
+
+```bash
+# Use Ollama to generate a report from context file
+python -m clients.local_model --project my-project --topic research \
+  --provider ollama --model llama3.1 --context-file context.txt
+
+# Use llama.cpp server
+python -m clients.local_model --project my-project --topic auth \
+  --provider llamacpp --model my-model --base-url http://localhost:8080 \
+  --context-file session_notes.txt
+
+# Preview without submitting
+python -m clients.local_model --project my-project --topic research \
+  --provider ollama --model llama3.1 --context-file context.txt --dry-run
+```
+
+### Quick manual notes
+
+```bash
+# Quick note from command line
+python -m clients.note --project my-project --topic storage --title "Backup strategy" \
+  --content "Fact: Daily snapshots at 2AM. Decision: Use incremental. Next: Test restore."
+
+# Note from file with prefixes (fact:, decision:, next:, etc.)
+python -m clients.note --project my-project --topic auth --file session_notes.txt
+
+# Note from stdin
+echo "Fact: Server uses port 8080. Decision: Keep as is." | python -m clients.note --project my-project --topic config --stdin
+
+# Preview without submitting
+python -m clients.note --project my-project --topic research --title "Finding" --content "Fact: X works" --dry-run
+```

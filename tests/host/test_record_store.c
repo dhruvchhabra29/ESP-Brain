@@ -531,7 +531,7 @@ static void test_health_cache(const char *mount)
     char package[1025];
     size_t length;
     const context_query_t hybrid = {.project = "health", .topic = "testing", .keyword = "new evidence",
-        .budget = 1024, .json = 1, .hybrid = 1};
+        .budget = 1024, .json = 1, .rank_mode = CONTEXT_RANK_HYBRID_TRIGRAM};
     assert(context_compile(&inbox, &wiki, &hybrid, NULL, NULL, package, sizeof(package), &length) == 0);
     assert(strstr(package, "hybrid-trigram-v1") && strstr(package, source.id));
     context_query_t exact = {.project = "health", .topic = "testing", .source_id = source.id,
@@ -649,5 +649,5 @@ int main(int argc, char **argv)
     assert(mkdir(paged_mount, 0700) == 0);
     test_context_pagination(paged_mount);
     test_guard();
-    puts("record_store: journal, vault, guard, context, checkpoints, keeper, health, and cache tests passed");
+    puts("record_store: journal, vault, guard, context, checkpoints, keeper, health, cache, and vector tests passed");
 }

@@ -13,6 +13,7 @@ fi
     firmware/components/storage/brain_guard.c firmware/components/storage/brain_context.c \
     firmware/components/storage/brain_keeper.c firmware/components/storage/brain_health.c \
     firmware/components/storage/brain_cache.c \
+    firmware/components/storage/brain_vector.c firmware/components/storage/brain_embedding.c \
     tests/host/test_record_store.c \
     "$@" -o "$scratch/record_store"
 "$scratch/record_store" "$scratch"
