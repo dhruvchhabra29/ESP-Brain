@@ -766,15 +766,22 @@ int store_find_filtered(record_store_t *store, const char *keyword, unsigned off
     return find_page(store, keyword, offset, select, match, guard, context, next, more, 0);
 }
 
-int store_find_visible(record_store_t *store, const char *keyword, store_select_t select,
-                       store_match_t match, store_guard_t guard, void *context)
+int store_find_visible_page(record_store_t *store, const char *keyword, unsigned offset,
+                            store_select_t select, store_match_t match, store_guard_t guard,
+                            void *context, unsigned *next, int *more)
 {
     if (!store->has_provenance || !select) {
         return EINVAL;
     }
+    return find_page(store, keyword, offset, select, match, guard, context, next, more, 1);
+}
+
+int store_find_visible(record_store_t *store, const char *keyword, store_select_t select,
+                       store_match_t match, store_guard_t guard, void *context)
+{
     unsigned next;
     int more;
-    return find_page(store, keyword, 0, select, match, guard, context, &next, &more, 1);
+    return store_find_visible_page(store, keyword, 0, select, match, guard, context, &next, &more);
 }
 
 int store_find_keyword(record_store_t *store, const char *keyword, unsigned offset,

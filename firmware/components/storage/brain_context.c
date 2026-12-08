@@ -11,7 +11,7 @@
 #define EXCERPT_LIMIT 160
 #define TRIGRAM_BINS 128
 #define HYBRID_TERMS 4
-#define HYBRID_SCAN_PAGES 4
+#define CONTEXT_SCAN_PAGES 4
 
 typedef struct {
     char id[STORE_ID_LENGTH + 1];
@@ -261,15 +261,15 @@ static int context_candidate(const store_record_t *entry, void *context)
 
 static int scan_collection(scan_t *scan)
 {
-    if (!scan->query->hybrid) {
-        return store_find_visible(scan->collection, scan->query->keyword, eligible, collect_candidate, scan_guard, scan);
-    }
     unsigned offset = 0;
     int more = 1;
-    for (unsigned page = 0; page < HYBRID_SCAN_PAGES && more; ++page) {
+    for (unsigned page = 0; page < CONTEXT_SCAN_PAGES && more; ++page) {
         unsigned next;
-        int error = store_list_ids(scan->collection, offset, STORE_SEARCH_SCAN, context_candidate,
-                                   scan_guard, scan, &next, &more);
+        int error = scan->query->hybrid
+            ? store_list_ids(scan->collection, offset, STORE_SEARCH_SCAN, context_candidate,
+                             scan_guard, scan, &next, &more)
+            : store_find_visible_page(scan->collection, scan->query->keyword, offset,
+                                      eligible, collect_candidate, scan_guard, scan, &next, &more);
         if (error) {
             return error;
         }

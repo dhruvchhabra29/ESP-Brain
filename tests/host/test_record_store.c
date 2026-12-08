@@ -474,6 +474,43 @@ static void test_keeper(const char *mount)
     assert(keeper_review(&keeper, second.id, collect, &draft) == 0 && strcmp(draft.bytes, semantic) == 0);
 }
 
+static void test_context_pagination(const char *mount)
+{
+    record_store_t inbox, wiki;
+    assert(store_open_inbox(&inbox, mount) == 0);
+    assert(store_open_wiki(&wiki, mount) == 0);
+    char word[24], ids[STORE_SEARCH_SCAN + 4][STORE_ID_LENGTH + 1];
+    for (unsigned i = 0; i < STORE_SEARCH_SCAN + 4; ++i) {
+        snprintf(word, sizeof(word), "pagination%u", i);
+        contribution_t report = {.project_id = "paged-context", .topic = "reports",
+            .source_id = word, .contributor = "fixture", .title = "Synthetic report",
+            .source = word, .source_size = strlen(word)};
+        store_record_t record;
+        assert(contribution_save(&inbox, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
+        strcpy(ids[i], record.id);
+    }
+    hits_t later = {0};
+    unsigned next;
+    int more;
+    assert(store_list_ids(&inbox, STORE_SEARCH_SCAN, 1, collect_match, NULL, &later, &next, &more) == 0);
+    assert(later.count == 1);
+    unsigned index = 0;
+    while (index < STORE_SEARCH_SCAN + 4 && strcmp(ids[index], later.ids[0]) != 0) {
+        ++index;
+    }
+    assert(index < STORE_SEARCH_SCAN + 4);
+    snprintf(word, sizeof(word), "pagination%u", index);
+    context_query_t query = {.project = "paged-context", .topic = "reports", .keyword = word,
+        .budget = 1024, .json = 1};
+    char output[1025];
+    size_t size;
+    assert(context_compile(&inbox, &wiki, &query, NULL, NULL, output, sizeof(output), &size) == 0);
+    assert(strstr(output, later.ids[0]) && strstr(output, word));
+    query.project = "foreign";
+    assert(context_compile(&inbox, &wiki, &query, NULL, NULL, output, sizeof(output), &size) == 0);
+    assert(!strstr(output, later.ids[0]) && !strstr(output, word));
+}
+
 static void test_health_cache(const char *mount)
 {
     record_store_t inbox, wiki, cache;
@@ -607,6 +644,10 @@ int main(int argc, char **argv)
     snprintf(health_mount, sizeof(health_mount), "%s/health", argv[1]);
     assert(mkdir(health_mount, 0700) == 0);
     test_health_cache(health_mount);
+    char paged_mount[192];
+    snprintf(paged_mount, sizeof(paged_mount), "%s/paged", argv[1]);
+    assert(mkdir(paged_mount, 0700) == 0);
+    test_context_pagination(paged_mount);
     test_guard();
     puts("record_store: journal, vault, guard, context, checkpoints, keeper, health, and cache tests passed");
 }

@@ -404,8 +404,8 @@ Current mode omits wiki revisions with a committed successor. History mode
 includes older revisions.
 
 The compiler compares ASCII keyword matches, ranks by occurrence count and
-evidence date, and deduplicates by exact source hash. It scans bounded
-inbox and wiki windows, includes up to six sources with IDs and hashes,
+evidence date, and deduplicates by exact source hash. It scans up to four
+pages each in the inbox and wiki, includes up to six sources with IDs and hashes,
 and emits an explicit marker when the budget omits sources. Output is
 normalized ASCII for a common byte and character budget of 256–4096.
 Excerpts replace non-ASCII bytes with `?`. Original record bytes stay intact.
