@@ -443,6 +443,12 @@ static void submit_line(char *line)
     } else if (strcmp(line, "nim-stop-retries") == 0) {
         puts(nim_bench_stop_retries() ? "NIM retries stopping" : "NIM no automatic retries");
         return;
+    } else if (strcmp(line, "vault-policy") == 0) {
+        result = usb_storage_submit(STORAGE_VAULT_POLICY, NULL, VAULT_POLICY_STATUS);
+    } else if (strcmp(line, "vault-policy require-sealed") == 0) {
+        result = usb_storage_submit(STORAGE_VAULT_POLICY, NULL, VAULT_POLICY_REQUIRE_SEALED);
+    } else if (strcmp(line, "vault-policy allow-plaintext") == 0) {
+        result = usb_storage_submit(STORAGE_VAULT_POLICY, NULL, VAULT_POLICY_ALLOW_PLAINTEXT);
     } else if (strcmp(line, "vault-unlock") == 0) {
         unsigned char key[VAULT_KEY_SIZE];
         if (read_frame(key, sizeof(key))) {
@@ -576,7 +582,7 @@ static void submit_line(char *line)
              "client-grant, client-revoke, client-find, client-read, client-meta, "
              "client-add, client-context, client-hybrid, client-vector, client-checkpoint, client-restore, nim-status, nim-mock, nim-live, "
              "nim-schedule, nim-schedule-status, nim-schedule-clear, nim-uplink, nim-stop-retries, "
-             "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, vault-unlock, "
+             "keeper-status, keeper-prepare, keeper-review, keeper-approve, keeper-apply, health, cache-add, vault-unlock, vault-policy, "
              "link-start, link-store, link-resume, link-forget, link-check, link-peers, link-stop, link-status, metrics");
         return;
     }

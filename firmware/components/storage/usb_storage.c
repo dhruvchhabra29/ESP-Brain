@@ -89,6 +89,7 @@ static storage_state_t state;
 static unsigned mounted_epoch;
 static unsigned char vault_key[VAULT_KEY_SIZE];
 static bool encrypted_volume;
+static bool require_sealed;
 static record_store_t store, inbox, wiki, checkpoints;
 static record_store_t keeper_jobs;
 static record_store_t cache;
@@ -241,7 +242,7 @@ static int unlock_volume(const unsigned char *key)
         if (errno != ENOENT) {
             return errno;
         }
-        return key ? EACCES : 0;
+        return key || require_sealed ? EACCES : 0;
     }
     unsigned char sealed[sizeof(VAULT_MARKER_TEXT) - 1 + VAULT_FILE_OVERHEAD + 1];
     unsigned char plain[sizeof(VAULT_MARKER_TEXT) - 1];
@@ -884,6 +885,22 @@ static void run_request(request_t *request)
         printf("STATE %s\n", state_names[state]);
         return;
     }
+    if (request->command == STORAGE_VAULT_POLICY) {
+        if (request->offset != VAULT_POLICY_STATUS) {
+            if (volume) {
+                puts("ERR 409 eject storage before changing vault policy");
+                return;
+            }
+            bool sealed = request->offset == VAULT_POLICY_REQUIRE_SEALED;
+            if (guard_nvs_save_vault_policy(sealed) != ESP_OK) {
+                puts("ERR 503 vault policy could not be saved");
+                return;
+            }
+            require_sealed = sealed;
+        }
+        printf("VAULT policy=%s\n", require_sealed ? "require-sealed" : "allow-plaintext");
+        return;
+    }
     if (request->command == STORAGE_UNLOCK) {
         int error = state == LOCKED && device && !volume &&
                     request->generation == atomic_load(&generation) ? request_guard(request) : EINVAL;
@@ -1109,6 +1126,7 @@ static void run_request(request_t *request)
     case STORAGE_ACCESS:
     case STORAGE_PROVIDER:
     case STORAGE_UNLOCK:
+    case STORAGE_VAULT_POLICY:
         break;
     }
 
@@ -1208,6 +1226,9 @@ esp_err_t usb_storage_start(void)
     clients_ready = guard_nvs_load(&clients) == ESP_OK;
     if (!clients_ready) {
         ESP_LOGW(TAG, "Client registry unavailable; client commands disabled");
+    }
+    if (guard_nvs_load_vault_policy(&require_sealed) != ESP_OK) {
+        ESP_LOGW(TAG, "Vault policy unreadable; only sealed media allowed");
     }
     esp_err_t error = start_storage();
     if (error != ESP_OK) {

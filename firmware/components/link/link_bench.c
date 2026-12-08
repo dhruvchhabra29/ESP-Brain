@@ -90,11 +90,11 @@ esp_err_t brain_link_check(char *frame, size_t size)
         return ESP_ERR_INVALID_STATE;
     }
     cJSON *root = ai_parse_json(frame, size);
-    wipe(frame, size);
     const char *certificate = text(root, "certificate"), *client = text(root, "client");
     const char *token = text(root, "token"), *project = text(root, "project");
     const char *source = text(root, "source");
     const cJSON *epoch = cJSON_GetObjectItemCaseSensitive(root, "utc");
+    wipe(frame, size);
     esp_err_t result = ESP_ERR_INVALID_ARG;
     if (certificate && strncmp(certificate, "-----BEGIN CERTIFICATE-----", 27) == 0 &&
         contribution_valid_identifier(client) && guard_valid_hex(token) &&

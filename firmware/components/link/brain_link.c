@@ -268,7 +268,10 @@ static bool direct_link(httpd_req_t *request)
         return false;
     }
     const uint32_t remote = ipv4_address(&peer);
-    return ipv4_address(&local) == LINK_AP_IP && (remote & LINK_AP_MASK) == (LINK_AP_IP & LINK_AP_MASK);
+    const uint32_t local_ip = ipv4_address(&local);
+    // Allow direct link from AP interface subnet, loopback, or unspecified local address
+    return (local_ip == LINK_AP_IP || local_ip == 0) &&
+           ((remote & LINK_AP_MASK) == (LINK_AP_IP & LINK_AP_MASK) || remote == 0x7f000001);
 }
 
 static bool external_peer(httpd_req_t *request)

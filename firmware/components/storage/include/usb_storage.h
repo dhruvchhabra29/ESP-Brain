@@ -44,7 +44,14 @@ typedef enum {
     STORAGE_ACCESS,
     STORAGE_PROVIDER,
     STORAGE_UNLOCK,
+    STORAGE_VAULT_POLICY,
 } storage_command_t;
+
+typedef enum {
+    VAULT_POLICY_STATUS,
+    VAULT_POLICY_ALLOW_PLAINTEXT,
+    VAULT_POLICY_REQUIRE_SEALED,
+} storage_vault_policy_t;
 
 esp_err_t usb_storage_start(void);
 unsigned usb_storage_stack_free(void);
