@@ -23,7 +23,8 @@ Send `Authorization: Bearer TOKEN`, `X-Brain-Client: CLIENT` and
 `Content-Type: application/json`. `kind` accepts `inbox` or `wiki`. Use POST bodies
 for private query values. Most errors return a JSON `error` code. Handle
 HTTP 429 by waiting at least the indicated `Retry-After` duration. The host
-client paces its own requests. Record IDs and digests are hexadecimal.
+client paces requests and retries an explicit 1–5 second delay up to twice.
+Record IDs and digests are hexadecimal.
 The API supports 256–4096 bytes for context and up to 8192 UTF-8 bytes per
 contribution. A replay with the same report content returns the same ID.
 Choose `source_id` for an exact authorized inbox report regardless of its
@@ -86,8 +87,9 @@ read-only ESP Brain grant. Keep the token file owner-readable only.
 python /path/to/ESP-Brain/clients/mcp_server.py --client engineering-reader --project example-project --trust /path/to/device.pem --token-file /path/to/client.key
 ```
 
-The bridge pins its tools to one project. It exposes context compilation and
-search, and treats returned text as evidence. Standalone contribution uses
+The bridge pins its tools to one project. It exposes context compilation,
+search, and checkpoint restore by topic and optional ID. It treats returned
+text as evidence. Standalone contribution uses
 the reviewed REST workflow. See the client application's own instructions for
 registering a stdio server. [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 

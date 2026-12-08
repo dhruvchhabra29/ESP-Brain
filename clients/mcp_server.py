@@ -27,6 +27,9 @@ TOOLS = {
         "topic": {"type": "string"}, "keyword": {"type": "string"},
         "kind": {"type": "string", "enum": ["inbox", "wiki"]},
     }),
+    "brain_restore": ("restore", "Restore a saved project checkpoint", {
+        "topic": {"type": "string"}, "id": {"type": "string"},
+    }),
 }
 
 
@@ -64,8 +67,9 @@ class Server:
         elif method == "tools/list":
             result = {"tools": [
                 {"name": name, "description": description, "annotations": {"readOnlyHint": True},
-                 "inputSchema": {"type": "object", "properties": fields, "additionalProperties": False}}
-                for name, (_, description, fields) in TOOLS.items()
+                 "inputSchema": {"type": "object", "properties": fields, "additionalProperties": False,
+                                 **({"required": ["topic"]} if action == "restore" else {})}}
+                for name, (action, description, fields) in TOOLS.items()
             ]}
         elif method == "tools/call":
             name, arguments = params.get("name"), params.get("arguments", {})
@@ -74,6 +78,10 @@ class Server:
             action, _, fields = TOOLS[name]
             if set(arguments) - set(fields):
                 return self.error(identifier, -32602, "Unexpected tool arguments")
+            if action == "restore" and not (
+                isinstance(arguments.get("topic"), str) and IDENTIFIER.fullmatch(arguments["topic"])
+            ):
+                return self.error(identifier, -32602, "A project topic is required")
             try:
                 content = self.link.request(action, project=self.project, **arguments).decode("utf-8")
                 result = {"content": [{"type": "text", "text": content}], "isError": False}

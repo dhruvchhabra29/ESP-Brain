@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from clients.brainlink import BrainLink, BrainLinkError
 from clients.mcp_server import Server, serve
@@ -18,6 +19,21 @@ from clients.repo_sync import sync
 
 
 class ClientTest(unittest.TestCase):
+    def test_only_explicit_short_rate_limits_retry(self):
+        link = BrainLink.__new__(BrainLink)
+        link._next_request = 0.0
+        link._exchange = Mock(side_effect=[BrainLinkError(429, "1"), BrainLinkError(429, "3"), b"saved"])
+        with (patch("clients.brainlink.time.monotonic", return_value=10),
+              patch("clients.brainlink.random.uniform", return_value=0.1)):
+            self.assertEqual(link.request("contribute", source_id="fixture"), b"saved")
+        self.assertEqual(link._exchange.call_count, 3)
+        self.assertEqual(link._next_request, 13.1)
+        for failure in (BrainLinkError(429, "99"), BrainLinkError(403, "1"), OSError("disconnect")):
+            link._exchange = Mock(side_effect=failure)
+            with self.assertRaises(type(failure)):
+                link.request("contribute", source_id="fixture")
+            link._exchange.assert_called_once()
+
     def test_tls_scope_cursor_and_stdio(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -98,17 +114,25 @@ class ClientTest(unittest.TestCase):
                         {"id": 4, "method": "tools/call", "params": {
                             "name": "brain_context", "arguments": {"project": "another-project"},
                         }},
+                        {"id": 5, "method": "tools/call", "params": {
+                            "name": "brain_restore", "arguments": {"topic": "topic"},
+                        }},
+                        {"id": 6, "method": "tools/call", "params": {"name": "brain_restore"}},
                     ]
                     inbound = io.BytesIO(b"".join(
                         (json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode() for message in commands
                     ))
                     outbound = io.StringIO()
                     serve(Server(link, "fixture"), inbound, outbound)
-                    init, tools, output, denied = [json.loads(line) for line in outbound.getvalue().splitlines()]
+                    init, tools, output, denied, restored, invalid = [
+                        json.loads(line) for line in outbound.getvalue().splitlines()
+                    ]
                     self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
-                    self.assertEqual(len(tools["result"]["tools"]), 2)
+                    self.assertEqual(len(tools["result"]["tools"]), 3)
                     self.assertFalse(output["result"]["isError"])
                     self.assertEqual(denied["error"]["code"], -32602)
+                    self.assertFalse(restored["result"]["isError"])
+                    self.assertEqual(invalid["error"]["code"], -32602)
                 finally:
                     server.shutdown()
                     thread.join()

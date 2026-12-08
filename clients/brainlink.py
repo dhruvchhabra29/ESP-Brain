@@ -3,6 +3,7 @@
 import argparse
 import http.client
 import json
+import random
 import re
 import ssl
 import sys
@@ -24,9 +25,10 @@ REQUEST_LIMIT = 18432
 
 
 class BrainLinkError(RuntimeError):
-    def __init__(self, status):
+    def __init__(self, status, retry_after=None):
         super().__init__(f"ESP Brain returned HTTP {status}")
         self.status = status
+        self.retry_after = retry_after
 
 
 class BrainLink:
@@ -51,13 +53,24 @@ class BrainLink:
         body = json.dumps(parameters, ensure_ascii=False, separators=(",", ":")).encode()
         if len(body) > REQUEST_LIMIT:
             raise ValueError("Request exceeds the device body limit")
+        for remaining in (2, 1, 0):
+            try:
+                return self._exchange(action, body)
+            except BrainLinkError as error:
+                delay = error.retry_after
+                if error.status != 429 or not remaining or not delay or not re.fullmatch(r"[1-5]", delay):
+                    raise
+                # Split simultaneous client retries while respecting the device's delay.
+                self._next_request = max(self._next_request, time.monotonic() + int(delay) + random.uniform(0.0, 0.25))
+
+    def _exchange(self, action, body):
         time.sleep(max(0.0, self._next_request - time.monotonic()))
         connection = http.client.HTTPSConnection(*self._address, context=self._context, timeout=12)
         try:
             connection.request("POST", f"/v1/{action}", body, self._headers)
             response = connection.getresponse()
             if response.status != 200:
-                raise BrainLinkError(response.status)
+                raise BrainLinkError(response.status, response.getheader("Retry-After"))
             data = response.read(RESPONSE_LIMIT + 1)
             if len(data) > RESPONSE_LIMIT:
                 raise ValueError("Response exceeds the device limit")
