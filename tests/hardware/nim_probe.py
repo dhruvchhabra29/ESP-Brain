@@ -27,8 +27,16 @@ PERSONAL_WIFI = {3, 4, 6, 7, 11, 12}
 
 def receive(port, pattern, timeout=15, access_points=None):
     deadline = time.monotonic() + timeout
+    pending = bytearray()
     while time.monotonic() < deadline:
-        line = port.read_until(b"\n", size=512).strip()
+        chunk = port.read_until(b"\n", size=512)
+        pending.extend(chunk)
+        if not chunk.endswith(b"\n"):
+            if len(pending) > 1024:
+                raise RuntimeError("Unexpected NIM response line length")
+            continue
+        line = bytes(pending).strip()
+        pending.clear()
         match = re.fullmatch(pattern, line)
         if match:
             return match
