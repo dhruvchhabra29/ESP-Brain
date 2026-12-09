@@ -122,6 +122,7 @@ static esp_err_t start_nim_probe(const char *size_text, nim_command_t command)
 
 static esp_err_t upload_report(char *line)
 {
+    int64_t parse_started = esp_timer_get_time();
     char *cursor;
     const char *command = strtok_r(line, " ", &cursor);
     bool wiki = strcmp(command, "wiki-add") == 0;
@@ -173,10 +174,13 @@ static esp_err_t upload_report(char *line)
     }
 
     frame->size = size;
+    int64_t frame_started = esp_timer_get_time();
+    frame->parse_us = (uint32_t)(frame_started - parse_started);
     if (!read_frame(frame->body, size)) {
         usb_storage_cancel_upload();
         return ESP_OK;
     }
+    frame->frame_us = (uint32_t)(esp_timer_get_time() - frame_started);
     storage_command_t operation = wiki ? STORAGE_WIKI_ADD :
         client ? STORAGE_CLIENT_ADD : STORAGE_INBOX_ADD;
     return usb_storage_finish_upload(operation);
@@ -598,7 +602,20 @@ static void submit_line(char *line)
 
 void app_main(void)
 {
+    esp_reset_reason_t reset_reason = esp_reset_reason();
     ESP_LOGI("esp_brain", "USB storage bench firmware");
+    ESP_LOGI("esp_brain", "Reset reason: %s (0x%x)",
+             reset_reason == ESP_RST_POWERON ? "POWERON" :
+             reset_reason == ESP_RST_EXT ? "EXTERNAL" :
+             reset_reason == ESP_RST_SW ? "SOFTWARE" :
+             reset_reason == ESP_RST_PANIC ? "PANIC" :
+             reset_reason == ESP_RST_INT_WDT ? "INT_WDT" :
+             reset_reason == ESP_RST_TASK_WDT ? "TASK_WDT" :
+             reset_reason == ESP_RST_WDT ? "WDT" :
+             reset_reason == ESP_RST_DEEPSLEEP ? "DEEPSLEEP" :
+             reset_reason == ESP_RST_BROWNOUT ? "BROWNOUT" :
+             reset_reason == ESP_RST_SDIO ? "SDIO" :
+             "UNKNOWN", reset_reason);
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0));
     esp_err_t error = usb_storage_start();
     if (error != ESP_OK) {

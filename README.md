@@ -1,174 +1,94 @@
-# ESP-Brain 🧠
+# ESP Brain
 
-**Your personal AI memory that lives on a tiny chip.**
+ESP Brain is an autonomous, provider-independent personal AI memory and knowledge appliance for ESP32-S3. It combines removable FAT32 storage, deterministic on-device processing, and optional external inference through NVIDIA NIM.
 
-Plug it into any computer via USB. It remembers everything your AI agents tell it, keeps it safe forever, and lets you move agents between machines instantly.
-
----
-
-## What Is It?
-
-A tiny computer (ESP32-S3) that plugs into USB. It gives your AI agents:
-
-- **Permanent memory** — survives power loss, reboots, unplugging
-- **Private** — encrypted, no cloud, no internet needed
-- **Portable** — unplug, move to another computer, agents pick up where they left off
-- **Shareable** — creates a private Wi-Fi hotspot so multiple computers can share memories
+**Release:** v0.1.0-alpha (Genesis) — Experimental Alpha  
+**Status:** ✅ Experimental Alpha — For developers and synthetic test data only  
+**⚠️ Not production-ready. Not for sensitive personal information.**
 
 ---
 
-## Quick Start (5 Minutes)
+## Architecture
 
-### What You Need
-- ESP32-S3 board (~$15) — [Amazon](https://amazon.com) / [Adafruit](https://adafruit.com)
-- USB-C cable
-- Computer (Mac, Windows, or Linux)
+- **Persistent memory:** BrainFS stores source reports, metadata, revisions, checkpoints and jobs on FAT32 USB storage. The normal mounted vault is plaintext. An opt-in authenticated encrypted vault and encrypted host snapshots are available, with physical recovery acceptance still open.
+- **On-device processing:** bounded keyword and optional trigram retrieval, scoped access, context compilation, checkpoints, integrity checks and job state work without an AI provider.
+- **Optional semantic processing:** BrainKeeper stages proposals from a configurable OpenAI-compatible provider. NVIDIA NIM and Nemotron are the initial provider. Live inference requires owner-configured Wi-Fi and credentials. Proposals require review.
 
-### 1. Get the Code
-```bash
-git clone https://github.com/dhruvchhabra29/ESP-Brain
-cd ESP-Brain
+## Hardware
+
+The tested board family is **ESP32-S3 N16R8** with 16 MB flash and 8 MB PSRAM. USB-host use needs supported board power and wiring plus a USB drive. Check the exact board revision and VBUS capacity before deployment. A computer is needed to build and flash firmware, or an already provisioned board can be accessed through its authorized hotspot.
+
+## Build and Test
+
+Install ESP-IDF v5.5.6 for `esp32s3`, then from the repository root run:
+
+```sh
+. /path/to/esp-idf/export.sh
+idf.py -C firmware set-target esp32s3
+idf.py -C firmware build
+sh tests/host/run.sh
+sh tests/host/run_inference.sh "$IDF_PATH"
+python3 -m pip install -r clients/requirements.txt
+python3 -m unittest discover -s tests/host -p 'test_*.py'
 ```
 
-### 2. Install Tools (one-time)
-```bash
-./install_tools.sh
-```
+Flash with `idf.py -C firmware -p PORT flash` after selecting the correct serial port. The firmware reports storage status over UART. Never use a production drive for bench tests.
 
-### 3. Flash the Brain onto the Chip
-```bash
-./flash_brain.sh
-```
-*Wait for "Done" — the chip now has a brain inside!*
+## Authorized Client Access
 
----
+Python REST, report import, backup and read-only MCP utilities are documented in [clients/README.md](clients/README.md). A client needs a provisioned device profile, trusted certificate and scoped credential. No supported integration reads complete commercial assistant histories automatically. Use supported exports or reviewed reports.
 
-## Using It with Your AI Agents
+`brain.py` is a legacy UART bench helper. Install `pyserial` and set `ESP_BRAIN_PORT` to the ESP32 serial device when multiple serial devices are present. Its quick-save path is a development interface, not the scoped REST client.
 
-### The Easiest Way (Python)
-```python
-from brain_agent_memory import create_memory
+## Privacy and Limits
 
-# One line — auto-generates session ID, uses real hardware
-memory = create_memory("my-agent", mock=False)
+The removable FAT32 vault is plaintext unless the explicit sealed-vault workflow is used. Host snapshots use a separate passphrase and recovery key. Keep keys outside the repository and maintain an independent recovery copy. The direct hotspot serves local access. Private off-network access needs a separately configured and verified gateway. The repository's WireGuard code is currently a stub and does not provide a working VPN tunnel. No public port forwarding is configured by default.
 
-# Use naturally in your agent
-memory.add_user_message("Research transformers")
-memory.add_assistant_message("Transformers use self-attention...")
-memory.add_tool_call("search", {"query": "transformer NLP"}, "47 papers found")
-memory.record_decision("Use BERT for classification", "Better for small data")
-memory.learn_fact("BERT outperforms on small datasets", "paper_2024")
+**ESP Brain does not promise:**
+- Automatic capture of every agent conversation
+- Permanent memory
+- Exact token savings
+- A functioning VPN
+- Production security
 
-# Get context for LLM
-context = memory.get_context(max_messages=20)
+Review the release evidence and security policy before storing private material.
 
-# Auto-saves every 30s + on exit
-```
+## Verified Features (v0.1.0-alpha)
 
-### Shift Agents Between Sessions/Machines (One Line!)
-```python
-# Move to new session (same agent, fresh session)
-new_memory = memory.shift_to("session-002")
+| Feature | Status | Evidence |
+|---------|--------|----------|
+| 1,000-record physical intake | ✅ | Run ID `5718513e`, 1,000 unique records |
+| Keyword retrieval | ✅ | 5.75s device, 0.84s verify |
+| Hybrid retrieval | ✅ | 9.80s device, 1.86s verify |
+| Vector retrieval | ✅ | 8.64s device, 1.86s verify |
+| Exact-source retrieval | ✅ | 1.89s device, 0.07s verify |
+| Cold/warm cache parity | ✅ | Identical on-device performance |
+| Project isolation | ✅ | ERR 403 cross-project |
+| Client revocation | ✅ | ERR 401 after revocation |
+| Persistence after reboot | ✅ | 1,325 indexed, 0 rejected |
+| Regression tests | ✅ | 26 Python + inference + C host |
 
-# Move to new agent type (researcher → coder)
-coder_memory = memory.shift_to("session-003", "coder-agent")
+## Known Limitations (Experimental Alpha)
 
-# All context preserved: messages, decisions, facts, tools, tags
-```
-
----
-
-## Works with Your Favorite Frameworks
-
-```python
-# LangChain
-from brain_agent_memory import LangChainMemory
-memory = LangChainMemory("agent", "session", mock=False)
-memory.add_user_message("Hello")
-
-# CrewAI
-from brain_agent_memory import CrewAIMemory
-memory = CrewAIMemory("agent", "session", mock=False)
-memory.save_task_output("task-1", "Research complete")
-
-# AutoGen
-from brain_agent_memory import AutoGenMemory
-memory = AutoGenMemory("agent", "session", mock=False)
-```
-
----
-
-## Other Cool Features
-
-| Feature | Command |
-|---------|---------|
-| **Private Wi-Fi Hotspot** | `python brain.py --hotspot` — creates private Wi-Fi for sharing |
-| **AI Summary** | `python brain.py --summary` — AI summarizes all memories |
-| **Search Memories** | `python brain.py --find "keyword"` |
-| **Backup All Agents** | `backup_all_agents([mem1, mem2], "backup.json")` |
-| **Restore from Backup** | `restore_agents("backup.json")` |
-
----
-
-## Hardware (Optional but Recommended)
-
-| Item | Cost | Purpose |
-|------|------|---------|
-| ESP32-S3 DevKit | ~$15 | The brain chip |
-| USB-C cable | $5 | Power + data |
-| Spare USB drive | $5 | Encrypted backup storage |
-
-**Total: ~$25 one-time. No subscriptions. Ever.**
-
----
-
-## Why ESP-Brain?
-
-| Problem | Typical Solution | ESP-Brain |
-|---------|------------------|-----------|
-| Agent forgets after reboot | Vector DB + persistence config | ✅ Hardware encrypted drive |
-| Move agent to another machine | Export/import configs | ✅ `memory.shift_to()` — one line |
-| Multiple agents sharing memory | Redis/Postgres + config | ✅ Private Wi-Fi hotspot |
-| Privacy | Cloud API keys | ✅ Air-gapped, encrypted, local |
-| Cost | $5-50/month cloud | **$20 one-time** |
-
----
-
-## Quick Commands Reference
-
-```bash
-# CLI tool (brain.py)
-python brain.py "remember this"           # Quick save
-python brain.py --find "milk"             # Search
-python brain.py --summary                 # AI summary
-python brain.py --hotspot                 # Start private Wi-Fi
-python brain.py                           # Interactive chat mode
-
-# Hardware tests (with ESP32 connected)
-python tests/hardware/vault_workflow.py --port /dev/ttyUSB0
-python tests/hardware/nim_probe.py --port /dev/ttyUSB0
-python tests/hardware/nim_schedule.py --port /dev/ttyUSB0 self-test
-```
-
----
-
-## File Structure (Minimal)
-
-```
-your_project/
-├── brain_agent_memory.py    # ← Only file needed for agents
-├── brain.py                  # CLI tool (optional)
-└── your_agent_code.py
-```
-
----
+| Limitation | Status |
+|------------|--------|
+| Host serial latency (~15s overhead) | Documented |
+| Serial port open/close triggers hardware reset | Workaround in test helper |
+| Cold-cache eject/reboot timeout (>45s) | Documented |
+| Hybrid retrieval margin (0.2s) | Documented |
+| Not production-secure | Explicit |
 
 ## License
 
-Apache 2.0 — Free for personal and commercial use.
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
----
+## Inspiration
 
-**Made with ❤️ for AI agents that deserve to remember.**
+Inspired by **Pi Brain** and the **LLM Wiki architecture** (Andrej Karpathy).
 
-*Built on ESP32-S3 • Encrypted • Offline-first • Open source*
+## Links
+
+- **Repository:** https://github.com/dhruvchhabra29/ESP-Brain
+- **Release:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v0.1.0-alpha
+- **Issues:** https://github.com/dhruvchhabra29/ESP-Brain/issues
+- **Documentation:** [RELEASE_REPORT.md](RELEASE_REPORT.md) | [FLASH_INSTRUCTIONS.md](FLASH_INSTRUCTIONS.md)

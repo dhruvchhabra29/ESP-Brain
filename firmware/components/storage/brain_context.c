@@ -9,11 +9,17 @@
 #include "vault.h"
 #include "brain_vector.h"
 #include "brain_embedding.h"
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#endif
 
 #define CONTEXT_SOURCES 6
 #define EXCERPT_LIMIT 160
 #define TRIGRAM_BINS 128
 #define HYBRID_TERMS 4
+// Keep broad scans bounded to the measured storage-worker latency budget.
 #define CONTEXT_SCAN_PAGES 4
 
 typedef struct {
@@ -44,6 +50,15 @@ typedef struct {
     int has_query_vector;
     vector_index_t *vector_index;
     context_rank_mode_t effective_rank_mode;
+    int indexed_candidates;
+    store_search_stats_t search_stats;
+    unsigned candidates_checked;
+    unsigned body_records_read;
+    size_t body_bytes_read;
+    uint64_t index_elapsed_us;
+    uint64_t verify_elapsed_us;
+    uint64_t wiki_elapsed_us;
+    unsigned wiki_files;
 } scan_t;
 
 static int eligible(const store_record_t *record, const unsigned char *metadata,
@@ -58,8 +73,8 @@ static int eligible(const store_record_t *record, const unsigned char *metadata,
     }
     if (scan->wiki) {
         char source[STORE_ID_LENGTH + 1], parent[STORE_ID_LENGTH + 1];
-        int error = vault_wiki_evidence(scan->inbox, record, metadata, project, topic,
-                                        source, parent, scan->date);
+        int error = vault_wiki_evidence_for(scan->inbox, record, metadata, project, topic,
+                                            query->source_id, source, parent, scan->date);
         if (error) {
             return error == ENOENT || error == EILSEQ || error == EINVAL ? 0 : -error;
         }
@@ -146,7 +161,13 @@ static void parse_hybrid_terms(scan_t *scan)
     const char *from = query;
     do {
         size_t size = strcspn(from, " ");
-        memcpy(scan->terms[scan->term_count++], from, size);
+        if (size && scan->term_count < HYBRID_TERMS) {
+            if (size >= sizeof(scan->terms[0])) {
+                size = sizeof(scan->terms[0]) - 1;
+            }
+            memcpy(scan->terms[scan->term_count], from, size);
+            scan->terms[scan->term_count++][size] = 0;
+        }
         from += size;
     } while (*from++);
 }
@@ -270,6 +291,9 @@ static int collect_candidate(const store_record_t *record, void *context)
         hybrid_vector_rank(scan, scan->collection->scratch, record->size, &entry);
     } else {
         extract(scan->collection->scratch, record->size, excerpt, &entry);
+        if (scan->query->keyword && !entry.score) {
+            return 0;
+        }
     }
 
     unsigned count = scan->count;
@@ -308,28 +332,114 @@ static int context_candidate(const store_record_t *entry, void *context)
     if (error) {
         return error == ENOENT || error == EILSEQ ? 0 : error;
     }
+    ++scan->candidates_checked;
     int selected = eligible(&record, scan->collection->provenance, record.provenance_size, scan);
     if (selected <= 0) {
         return -selected;
     }
-    error = store_inspect(scan->collection, entry->id, &record);
+#ifdef ESP_PLATFORM
+    int64_t verify_started = esp_timer_get_time();
+#endif
+    error = store_verify_inspected_body(scan->collection, &record);
+    if (!error) {
+        ++scan->body_records_read;
+        scan->body_bytes_read += record.size;
+    }
+#ifdef ESP_PLATFORM
+    scan->verify_elapsed_us += (uint64_t)(esp_timer_get_time() - verify_started);
+#endif
     return error ? error : collect_candidate(&record, scan);
 }
 
+#ifdef ESP_PLATFORM
+static void retrieval_profile(const scan_t *scan, int64_t started, int result)
+{
+    store_io_stats_t record_io;
+    store_io_stats_read(&record_io);
+    ESP_LOGI("brain_context",
+             "RETRIEVAL result=%d total_us=%lld index_us=%llu verify_us=%llu index_entries=%u "
+             "scope_entries=%u index_hits=%u candidates=%u bodies=%u body_bytes=%u index_files=%u "
+             "index_bytes=%u record_files=%u record_bytes=%u heap_internal_free=%u psram_free=%u "
+             "heap_internal_largest=%u psram_largest=%u wiki_us=%llu wiki_files=%u",
+             result, (long long)(esp_timer_get_time() - started),
+             (unsigned long long)scan->index_elapsed_us,
+             (unsigned long long)scan->verify_elapsed_us,
+             scan->search_stats.entries_read, scan->search_stats.scope_matches,
+             scan->search_stats.hits, scan->candidates_checked, scan->body_records_read,
+             (unsigned)scan->body_bytes_read,
+             scan->search_stats.file_opens, (unsigned)scan->search_stats.bytes_read,
+             record_io.file_opens, (unsigned)record_io.bytes_read,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+             (unsigned long long)scan->wiki_elapsed_us, scan->wiki_files);
+}
+#endif
+
 static int scan_collection(scan_t *scan)
 {
+    if (scan->collection == scan->inbox && scan->query->keyword) {
+        if (scan->effective_rank_mode == CONTEXT_RANK_KEYWORD) {
+            scan->term_count = 1;
+            strncpy(scan->terms[0], scan->query->keyword, sizeof(scan->terms[0]) - 1);
+            features((const unsigned char *)scan->query->keyword,
+                     strlen(scan->query->keyword), scan->trigrams);
+        }
+        /* Keyword mode only needs top 6; hybrid/vector use full 12 for broader recall. */
+        unsigned hit_limit = (scan->effective_rank_mode == CONTEXT_RANK_KEYWORD) ? 6 : STORE_SEARCH_INDEX_HITS;
+        store_search_hit_t hits[STORE_SEARCH_INDEX_HITS];
+        store_search_stats_t stats = {0};
+        unsigned count = 0;
+        const char *terms[HYBRID_TERMS];
+        for (unsigned i = 0; i < scan->term_count; ++i) {
+            terms[i] = scan->terms[i];
+        }
+#ifdef ESP_PLATFORM
+        int64_t index_started = esp_timer_get_time();
+#endif
+        int indexed = store_search_index_query(scan->collection, scan->query->project,
+                            scan->query->topic, scan->query->from_date, scan->query->to_date,
+                            terms, scan->term_count, scan->trigrams,
+                            scan_guard, scan, hits, &count, &stats);
+        scan->search_stats.entries_read += stats.entries_read;
+        scan->search_stats.scope_matches += stats.scope_matches;
+        scan->search_stats.hits += stats.hits;
+        scan->search_stats.partial |= stats.partial;
+        scan->search_stats.file_opens += stats.file_opens;
+        scan->search_stats.bytes_read += stats.bytes_read;
+#ifdef ESP_PLATFORM
+        scan->index_elapsed_us += (uint64_t)(esp_timer_get_time() - index_started);
+#endif
+        if (!indexed && count) {
+            scan->indexed_candidates = 1;
+            unsigned before = scan->count;
+            for (unsigned i = 0; i < count && i < hit_limit; ++i) {
+                store_record_t entry = {0};
+                strcpy(entry.id, hits[i].id);
+                int error = context_candidate(&entry, scan);
+                if (error) {
+                    return error;
+                }
+            }
+            if (scan->count > before) {
+                return 0;
+            }
+        } else if (indexed && indexed != ENOENT && indexed != ENOTSUP &&
+                   indexed != EILSEQ && indexed != EINVAL) {
+            return indexed;
+        }
+    }
     unsigned offset = 0;
     int more = 1;
+    if (scan->effective_rank_mode != CONTEXT_RANK_KEYWORD) {
+        return store_list_ids(scan->collection, 0, CONTEXT_SCAN_PAGES * STORE_SEARCH_SCAN,
+                              context_candidate, scan_guard, scan, &offset, &more);
+    }
     for (unsigned page = 0; page < CONTEXT_SCAN_PAGES && more; ++page) {
         unsigned next;
-        int error;
-        if (scan->effective_rank_mode == CONTEXT_RANK_KEYWORD) {
-            error = store_find_visible_page(scan->collection, scan->query->keyword, offset,
+        int error = store_find_visible_page(scan->collection, scan->query->keyword, offset,
                                             eligible, collect_candidate, scan_guard, scan, &next, &more);
-        } else {
-            error = store_list_ids(scan->collection, offset, STORE_SEARCH_SCAN, context_candidate,
-                                   scan_guard, scan, &next, &more);
-        }
         if (error) {
             return error;
         }
@@ -369,11 +479,13 @@ static int render(const scan_t *scan, char *output, size_t *size)
                           "{\"schema_version\":1,\"project\":\"%s\",\"mode\":\"%s\","
                           "\"coverage\":\"%s\",\"ranking\":\"%s\",\"sources\":[",
                           query->project, mode,
-                          query->source_id ? "exact-inbox" : "bounded",
+                          query->source_id ? "exact-source-lineage" :
+                              scan->indexed_candidates ? "incremental-index-partial" : "bounded",
                           rank_mode_name(scan->effective_rank_mode));
     } else {
         written = snprintf(output, limit + 1, "# Context for %s\n\nMode: %s. %s.\n",
-                           query->project, mode, query->source_id ? "Exact inbox source" : "Bounded source scan");
+                           query->project, mode,
+                           query->source_id ? "Exact source and linked wiki" : "Bounded source scan");
     }
     const char *footer_true = query->json ? "],\"budget_truncated\":true}\n" : "\nBudget truncated.\n";
     const char *footer_false = query->json ? "],\"budget_truncated\":false}\n" : "\nEnd of context.\n";
@@ -417,10 +529,39 @@ static int render(const scan_t *scan, char *output, size_t *size)
     return 0;
 }
 
+static int scan_wiki(scan_t *scan, record_store_t *wiki)
+{
+    scan->collection = wiki;
+    scan->wiki = 1;
+#ifdef ESP_PLATFORM
+    int64_t started = esp_timer_get_time();
+    store_io_stats_t before, after;
+    store_io_stats_read(&before);
+#endif
+    int error;
+    if (scan->query->source_id) {
+        unsigned offset;
+        int more;
+        error = store_list_ids(wiki, 0, CONTEXT_SCAN_PAGES * STORE_SEARCH_SCAN,
+                               context_candidate, scan_guard, scan, &offset, &more);
+    } else {
+        error = scan_collection(scan);
+    }
+#ifdef ESP_PLATFORM
+    store_io_stats_read(&after);
+    scan->wiki_files = after.file_opens - before.file_opens;
+    scan->wiki_elapsed_us = (uint64_t)(esp_timer_get_time() - started);
+#endif
+    return error;
+}
+
 int context_compile(record_store_t *inbox, record_store_t *wiki, const context_query_t *query,
                     store_guard_t guard, void *context, char *output, size_t capacity,
                     size_t *size)
 {
+#ifdef ESP_PLATFORM
+    int64_t profile_started = esp_timer_get_time();
+#endif
     if (!query || !contribution_valid_identifier(query->project) ||
         (query->topic && !contribution_valid_identifier(query->topic)) ||
         (query->source_id && (!store_valid_id(query->source_id) ||
@@ -434,6 +575,7 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
         !output || capacity <= query->budget || !size) {
         return EINVAL;
     }
+    store_io_stats_reset();
 
     scan_t scan = {
         .query = query,
@@ -453,7 +595,14 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
         if (!error) {
             error = context_candidate(&entry, &scan);
         }
-        return error ? error : scan.count ? render(&scan, output, size) : ENOENT;
+        if (!error) {
+            error = scan_wiki(&scan, wiki);
+        }
+        int result = error ? error : scan.count ? render(&scan, output, size) : ENOENT;
+#ifdef ESP_PLATFORM
+        retrieval_profile(&scan, profile_started, result);
+#endif
+        return result;
     }
 
     context_rank_mode_t effective_rank_mode = query->rank_mode;
@@ -489,10 +638,12 @@ int context_compile(record_store_t *inbox, record_store_t *wiki, const context_q
     if (error) {
         return error;
     }
-    scan.collection = wiki;
-    scan.wiki = 1;
-    error = scan_collection(&scan);
-    return error ? error : render(&scan, output, size);
+    error = scan_wiki(&scan, wiki);
+    int result = error ? error : render(&scan, output, size);
+#ifdef ESP_PLATFORM
+    retrieval_profile(&scan, profile_started, result);
+#endif
+    return result;
 }
 
 void context_features(const unsigned char *text, size_t size, uint8_t bins[TRIGRAM_BINS])

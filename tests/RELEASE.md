@@ -13,7 +13,7 @@ build twice into separate directories and compare the three flashed images.
 ```bash
 sh tests/host/run.sh
 sh tests/host/run_inference.sh "$IDF_PATH"
-python -m unittest discover -s tests/host -p 'test_*.py'
+python3 -m unittest discover -s tests/host -p 'test_*.py'
 sh tests/release_build.sh /absolute/path/to/new-build-root
 ```
 

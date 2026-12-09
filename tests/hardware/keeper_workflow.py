@@ -127,12 +127,14 @@ def main():
             expect(port, b"EJECTED safe to remove")
             reset(port)
             expect(port, b"usb_storage: READY")
-            context = f"client-hybrid {reader} {reader_token} m5-fixture {topic} synthetic+report json 2048 current"
+            context = f"client-context {reader} {reader_token} m5-fixture {topic} @{semantic_id} json 2048 current"
             send(port, context)
             package = response(port, b"CONTEXT")
             ids = [item["id"] for item in json.loads(package)["sources"]]
             if semantic_id not in ids or revision.decode() not in ids:
-                raise RuntimeError("The second scoped client did not receive the original and derived evidence")
+                raise RuntimeError("The second scoped client did not receive the original and derived evidence; "
+                                   f"returned={ids}, expected={[semantic_id, revision.decode()]}, "
+                                   f"package={package.decode('utf-8', errors='replace')[:1200]}")
             revoke(reader)
             send(port, context)
             expect(port, b"ERR 401 invalid client credential")

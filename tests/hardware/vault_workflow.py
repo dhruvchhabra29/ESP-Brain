@@ -64,7 +64,7 @@ def verify_workflow(port):
     sibling = raw("m2-a", "unrelated", "second")
     outside = raw("m2-b", "storage", "third")
     send(port, "vault-index")
-    line_matching(port, rb"INDEX records=[0-9]+ partial=0")
+    line_matching(port, rb"INDEX records=[0-9]+ partial=[01]")
     send(port, f"inbox-duplicate {source}")
     expect(port, f"DUPLICATE {sibling}".encode())
     send(port, f"inbox-duplicate {outside}")

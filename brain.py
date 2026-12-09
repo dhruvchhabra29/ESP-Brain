@@ -13,16 +13,18 @@ Usage:
 import sys
 import json
 import serial
+from serial.tools import list_ports
 import time
 import hashlib
 import secrets
 import argparse
+import os
 from pathlib import Path
 
 # ═══════════════════════════════════════════════════════════════
 # CONFIG - Change these once, then forget
 # ═══════════════════════════════════════════════════════════════
-PORT = "/dev/cu.usbmodem5AB90796581"  # Your ESP32 port (run: ls /dev/cu.usbmodem*)
+PORT = os.environ.get("ESP_BRAIN_PORT")
 BAUD = 115200
 TIMEOUT = 5
 
@@ -31,12 +33,20 @@ TIMEOUT = 5
 # ═══════════════════════════════════════════════════════════════
 
 class Brain:
-    def __init__(self, port=PORT):
-        self.port = port
+    def __init__(self, port=None):
+        self.port = port if port is not None else PORT
         self.ser = None
     
     def connect(self):
         """Open connection to ESP32"""
+        if not self.port:
+            ports = list(list_ports.comports())
+            if len(ports) != 1:
+                choices = ", ".join(port.device for port in ports) or "none"
+                raise RuntimeError(
+                    f"Set ESP_BRAIN_PORT to the ESP32 serial port. Detected: {choices}"
+                )
+            self.port = ports[0].device
         self.ser = serial.Serial(self.port, BAUD, timeout=TIMEOUT)
         time.sleep(0.5)
         self.ser.reset_input_buffer()

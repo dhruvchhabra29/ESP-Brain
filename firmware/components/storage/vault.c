@@ -100,6 +100,78 @@ int vault_index_duplicate(const vault_index_t *index, const char *id,
     return !duplicate[0] && index->partial ? EAGAIN : 0;
 }
 
+typedef struct {
+    record_store_t *store;
+    const store_record_t *source;
+    const char *project;
+    char *duplicate;
+    store_guard_t guard;
+    void *guard_context;
+} duplicate_scan_t;
+
+static int duplicate_scan_guard(void *context)
+{
+    duplicate_scan_t *scan = context;
+    return scan->guard ? scan->guard(scan->guard_context) : 0;
+}
+
+static int find_duplicate_record(const store_record_t *record, void *context)
+{
+    duplicate_scan_t *scan = context;
+    store_record_t verified;
+    int error = store_inspect_header(scan->store, record->id, &verified);
+    if (error) {
+        return error;
+    }
+    if (strcmp(verified.id, scan->source->id) == 0 ||
+        strcmp(verified.sha256, scan->source->sha256) != 0) {
+        return 0;
+    }
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    error = vault_record_scope(scan->store->provenance, verified.provenance_size, project, topic);
+    if (error) {
+        return error;
+    }
+    if (strcmp(project, scan->project) == 0 &&
+        (!scan->duplicate[0] || strcmp(verified.id, scan->duplicate) < 0)) {
+        strcpy(scan->duplicate, verified.id);
+    }
+    return 0;
+}
+
+int vault_index_duplicate_lookup(const vault_index_t *index, record_store_t *inbox, const char *id,
+                                 store_guard_t guard, void *context,
+                                 char duplicate[STORE_ID_LENGTH + 1])
+{
+    int error = vault_index_duplicate(index, id, duplicate);
+    if (error != EAGAIN || !inbox) {
+        return error;
+    }
+
+    store_record_t source;
+    error = store_inspect_header(inbox, id, &source);
+    if (error) {
+        return error;
+    }
+    char project[CONTRIBUTION_ID_LIMIT + 1], topic[CONTRIBUTION_ID_LIMIT + 1];
+    error = vault_record_scope(inbox->provenance, source.provenance_size, project, topic);
+    if (error) {
+        return error;
+    }
+
+    duplicate_scan_t scan = {inbox, &source, project, duplicate, guard, context};
+    unsigned offset = 0;
+    int more = 0;
+    do {
+        error = store_list_ids(inbox, offset, STORE_SEARCH_SCAN, find_duplicate_record,
+                               duplicate_scan_guard, &scan, &offset, &more);
+    } while (!error && more && offset < VAULT_INDEX_SCAN_LIMIT);
+    if (error) {
+        return error;
+    }
+    return more ? EAGAIN : 0;
+}
+
 static int valid_page(const vault_page_t *page)
 {
     return page && contribution_valid_identifier(page->project) &&
@@ -286,9 +358,9 @@ static int read_link(const char *metadata, const char *field, char *output, int 
     return store_valid_id(output) ? 0 : EILSEQ;
 }
 
-int vault_wiki_evidence(record_store_t *inbox, const store_record_t *revision,
+int vault_wiki_evidence_for(record_store_t *inbox, const store_record_t *revision,
                         const unsigned char *metadata, const char *project, const char *topic,
-                        char source[STORE_ID_LENGTH + 1], char parent[STORE_ID_LENGTH + 1],
+                        const char *expected_source, char source[STORE_ID_LENGTH + 1], char parent[STORE_ID_LENGTH + 1],
                         char date[11])
 {
     char text[STORE_PROVENANCE_LIMIT + 1];
@@ -305,6 +377,9 @@ int vault_wiki_evidence(record_store_t *inbox, const store_record_t *revision,
     if (error) {
         return error;
     }
+    if (expected_source && strcmp(source, expected_source)) {
+        return ENOENT;
+    }
     store_record_t record;
     error = store_inspect_header(inbox, source, &record);
     if (error) {
@@ -320,7 +395,16 @@ int vault_wiki_evidence(record_store_t *inbox, const store_record_t *revision,
         return EILSEQ;
     }
     contribution_evidence_date(inbox->provenance, record.provenance_size, date);
-    return store_inspect(inbox, source, &record);
+    return store_verify_inspected_body(inbox, &record);
+}
+
+int vault_wiki_evidence(record_store_t *inbox, const store_record_t *revision,
+                        const unsigned char *metadata, const char *project, const char *topic,
+                        char source[STORE_ID_LENGTH + 1], char parent[STORE_ID_LENGTH + 1],
+                        char date[11])
+{
+    return vault_wiki_evidence_for(inbox, revision, metadata, project, topic, NULL,
+                                   source, parent, date);
 }
 
 typedef struct {

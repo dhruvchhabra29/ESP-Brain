@@ -1,5 +1,8 @@
 # ESP Brain clients
 
+The command examples use `python3` for macOS and Linux. On Windows, use
+`py -3` in place of `python3`.
+
 The device API uses HTTPS and JSON POST requests. Provision an owner-signed
 device certificate and a scoped grant using the firmware bench. Keep bearer
 tokens in a password manager or an owner-only file outside Git. The default
@@ -105,14 +108,14 @@ or recording previews in shared logs. Use a private file for reviewed input.
 ### Codex
 
 ```bash
-python -m clients.codex_integration --project my-project --topic storage --report-file codex_report.json
+python3 -m clients.codex_integration --project my-project --topic storage --report-file codex_report.json
 ```
 
 ### Claude Code
 
 ```bash
-python -m clients.claude_integration --project my-project --topic storage --report-file claude_report.json
-python -m clients.claude_integration --project my-project --topic auth --repository . --cursor-file cursor.json
+python3 -m clients.claude_integration --project my-project --topic storage --report-file claude_report.json
+python3 -m clients.claude_integration --project my-project --topic auth --repository . --cursor-file cursor.json
 ```
 
 Previewing leaves the Git cursor unchanged. The cursor advances only after the
@@ -123,8 +126,8 @@ used when submitting.
 ### ChatGPT import
 
 ```bash
-python -m clients.chatgpt_import --project my-project --topic research --export-file conversations.json --interactive
-python -m clients.chatgpt_import --project my-project --topic research --export-file conversations.json --conversation-ids conv1 conv2
+python3 -m clients.chatgpt_import --project my-project --topic research --export-file conversations.json --interactive
+python3 -m clients.chatgpt_import --project my-project --topic research --export-file conversations.json --conversation-ids conv1 conv2
 ```
 
 Use `--interactive` to select individual messages. An invalid selection stops
@@ -140,9 +143,9 @@ JSON for review. Choose `--provider ollama`, `llamacpp` or `vllm` to match
 the server. Use `--base-url` if the server listens on a different local port.
 
 ```bash
-python -m clients.local_model --project my-project --topic research \
+python3 -m clients.local_model --project my-project --topic research \
   --generate --provider ollama --model my-installed-model --context-file context.txt > draft.json
-python -m clients.local_model --project my-project --topic research \
+python3 -m clients.local_model --project my-project --topic research \
   --report-file draft.json --send --client my-contributor --trust device.crt
 ```
 
@@ -154,15 +157,15 @@ derive a fresh one from its content.
 
 ```bash
 # Preview a synthetic note from command line
-python -m clients.note --project my-project --topic storage --title "Backup strategy" \
+python3 -m clients.note --project my-project --topic storage --title "Backup strategy" \
   --content "Fact: Daily snapshots at 2AM. Decision: Use incremental. Next: Test restore."
 
 # Note from file with prefixes (fact:, decision:, next:, etc.)
-python -m clients.note --project my-project --topic auth --file session_notes.txt
+python3 -m clients.note --project my-project --topic auth --file session_notes.txt
 
 # Note from stdin
-echo "Fact: Server uses port 8080. Decision: Keep as is." | python -m clients.note --project my-project --topic config --stdin
+echo "Fact: Server uses port 8080. Decision: Keep as is." | python3 -m clients.note --project my-project --topic config --stdin
 
 # Preview without submitting
-python -m clients.note --project my-project --topic research --title "Finding" --content "Fact: X works" --dry-run
+python3 -m clients.note --project my-project --topic research --title "Finding" --content "Fact: X works" --dry-run
 ```

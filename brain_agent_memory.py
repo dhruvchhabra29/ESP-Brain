@@ -1,22 +1,10 @@
 #!/usr/bin/env python3
-"""
-Auto-Save Session Memory for AI Agents using ESP-Brain
-========================================================
-Drop-in memory manager that auto-saves all session contexts.
-Supports: LangChain, CrewAI, AutoGen, AutoGPT, custom agents.
+"""Experimental host-side session buffer and manual JSON handoff helper.
 
-Usage:
-    from brain_agent_memory import AutoMemory
-    
-    memory = AutoMemory(agent_id="researcher", session_id="sess-001")
-    memory.add_message("user", "Research transformers")
-    memory.add_message("assistant", "Transformers use attention...")
-    memory.record_decision("Chose BERT for classification")
-    memory.learn_fact("BERT outperforms on small datasets")
-    
-    # Auto-saves every 30s + on exit
-    # Shift to new session/machine:
-    new_memory = memory.shift_to("session-002", "researcher-v2")
+The default keeps data in process memory and does not restore records from the
+ESP vault. Use scoped clients in ``clients/`` for reviewed device contributions
+and context retrieval. The optional legacy UART save path is unscoped and is
+not suitable for private or production memory.
 """
 
 import json
@@ -37,7 +25,6 @@ from dataclasses import dataclass, asdict, field
 
 BRAIN_SCRIPT = Path(__file__).parent / "brain.py"
 AUTO_SAVE_INTERVAL = 30  # seconds
-MAX_SESSION_SIZE = 100000  # chars before auto-summary
 
 # ═══════════════════════════════════════════════════════════════
 # DATA MODELS
@@ -81,10 +68,13 @@ class AgentState:
 # ═══════════════════════════════════════════════════════════════
 
 class BrainClient:
-    def __init__(self, brain_script: Path = BRAIN_SCRIPT, mock: bool = False):
+    def __init__(self, brain_script: Path = BRAIN_SCRIPT, mock: bool = False, port: str = None):
         self.brain_script = brain_script
         self.mock = mock
-        self._python = "/Users/dhruvchhabra/.hermes/tools/python-3.14.9+20261021-darwin-arm64/bin/python"
+        self.port = port
+        # Auto-detect Python interpreter
+        import sys
+        self._python = sys.executable
     
     def _run(self, *args) -> str:
         if self.mock:
@@ -97,8 +87,12 @@ class BrainClient:
                 return "mock_note_id"
             return "mock_response"
         
+        command = [self._python, str(self.brain_script)]
+        if self.port:
+            command.extend(["--port", self.port])
+        command.extend(args)
         result = subprocess.run(
-            [self._python, str(self.brain_script)] + list(args),
+            command,
             capture_output=True, text=True, timeout=30
         )
         if result.returncode != 0:
@@ -113,30 +107,17 @@ class BrainClient:
         return self._run("--find", query)
     
     def get_summary(self) -> str:
-        return self._run("--summary")
+        raise NotImplementedError("Session summarization is not implemented by this legacy helper")
 
 # ═══════════════════════════════════════════════════════════════
 # AUTO-MEMORY MANAGER
 # ═══════════════════════════════════════════════════════════════
 
 class AutoMemory:
-    """
-    Drop-in memory manager for any AI agent.
-    
-    Usage:
-        memory = AutoMemory(agent_id="researcher", session_id="sess-001")
-        memory.add_message("user", "Research transformers")
-        memory.add_message("assistant", "Transformers use attention...")
-        memory.record_decision("Chose BERT over GPT for classification")
-        memory.learn_fact("BERT outperforms on small datasets")
-        
-        # Auto-saves every 30s + on exit
-        # Restore later:
-        memory2 = AutoMemory(agent_id="researcher", session_id="sess-001")
-        # All context restored!
-        
-        # Shift to new session/machine:
-        new_memory = memory.shift_to("session-002", "researcher-v2")
+    """In-process session buffer with explicit JSON export/import.
+
+    This is not a durable ESP Brain client. ``auto_save=True`` opts into the
+    legacy unscoped UART writer and must not be used for private data.
     """
     
     def __init__(
@@ -149,7 +130,8 @@ class AutoMemory:
         brain_script: Path = BRAIN_SCRIPT,
         auto_save_interval: int = AUTO_SAVE_INTERVAL,
         port: str = None,
-        mock: bool = False
+        mock: bool = False,
+        auto_save: bool = False
     ):
         self.agent_id = agent_id
         self.session_id = session_id
@@ -157,7 +139,7 @@ class AutoMemory:
         self.model = model
         self.system_prompt = system_prompt
         
-        self.brain = BrainClient(brain_script, mock=mock)
+        self.brain = BrainClient(brain_script, mock=mock, port=port)
         self.project = f"agent-{agent_id}"
         self.note_id = f"session-{session_id}"
         
@@ -175,30 +157,9 @@ class AutoMemory:
         self._running = False
         self.auto_save_interval = auto_save_interval
         
-        # Try to restore existing session
-        self._restore()
-        
-        # Start auto-save
-        self._start_auto_save()
-        
-        # Ensure save on exit
-        atexit.register(self.save)
-    
-    def _restore(self):
-        """Try to load existing session from ESP-Brain"""
-        try:
-            result = self.brain.search(f"agent-{self.agent_id} session-{self.session_id}")
-            if "MATCH" in result:
-                lines = result.strip().split('\n')
-                for line in lines:
-                    if line.startswith("MATCH"):
-                        parts = line.split()
-                        if len(parts) >= 2:
-                            note_id = parts[1]
-                            print(f"🔄 Restored session {self.session_id} for agent {self.agent_id}")
-                            break
-        except Exception as e:
-            print(f"ℹ️  New session (no previous state): {e}")
+        if auto_save:
+            self._start_auto_save()
+            atexit.register(self.save)
     
     def _start_auto_save(self):
         self._running = True
@@ -218,7 +179,6 @@ class AutoMemory:
     def add_message(self, role: str, content: str, metadata: Dict = None):
         msg = AgentMessage(role=role, content=content, metadata=metadata or {})
         self.state.messages.append(msg)
-        self._maybe_summarize()
     
     def add_user_message(self, content: str, metadata: Dict = None):
         self.add_message("user", content, metadata)
@@ -272,30 +232,17 @@ class AutoMemory:
             "updated_at": self.state.updated_at
         }
     
-    def _maybe_summarize(self):
-        total_chars = sum(len(m.content) for m in self.state.messages)
-        if total_chars > MAX_SESSION_SIZE and not self.state.context_summary:
-            threading.Thread(target=self._generate_summary, daemon=True).start()
-    
-    def _generate_summary(self):
-        try:
-            summary = self.brain.get_summary()
-            self.state.context_summary = summary
-        except:
-            pass
-    
     def save(self):
-        """Explicit save to ESP-Brain"""
+        """Use the legacy unscoped UART writer; prefer reviewed scoped clients."""
         try:
             content = self.state.to_json()
             self.brain.save_note(self.project, self.note_id, content)
-            print(f"💾 Auto-saved session {self.session_id} for agent {self.agent_id}")
+            print(f"Saved session {self.session_id} through the legacy UART interface")
         except Exception as e:
             print(f"⚠️  Save failed: {e}")
     
     def shift_to(self, new_session_id: str, new_agent_id: str = None) -> 'AutoMemory':
-        """Shift agent to new session/machine. Returns new AutoMemory with all context."""
-        self.save()
+        """Copy in-process state to another session object; does not persist it."""
         
         new_memory = AutoMemory(
             agent_id=new_agent_id or self.agent_id,
@@ -322,8 +269,6 @@ class AutoMemory:
             updated_at=datetime.now().isoformat()
         )
         
-        new_memory.save()
-        print(f"🔄 Shifted agent {self.agent_id} -> {new_agent_id or self.agent_id} in session {new_session_id}")
         return new_memory
     
     def export_for_handoff(self) -> str:
@@ -345,7 +290,6 @@ class AutoMemory:
         memory.state.facts_learned = data.get("facts_learned", [])
         memory.state.context_summary = data.get("context_summary", "")
         memory.state.tags = data.get("tags", [])
-        memory.save()
         return memory
 
 # ═══════════════════════════════════════════════════════════════
@@ -353,7 +297,7 @@ class AutoMemory:
 # ═══════════════════════════════════════════════════════════════
 
 class LangChainMemory:
-    """LangChain-compatible memory wrapper"""
+    """Thin convenience wrapper; framework compatibility is not validated."""
     
     def __init__(self, agent_id: str, session_id: str, **kwargs):
         self.memory = AutoMemory(agent_id, session_id, agent_type="langchain", **kwargs)
@@ -372,7 +316,7 @@ class LangChainMemory:
         return {"history": self.memory.get_context()}
 
 class CrewAIMemory:
-    """CrewAI-compatible memory wrapper"""
+    """Thin convenience wrapper; framework compatibility is not validated."""
     
     def __init__(self, agent_id: str, session_id: str, **kwargs):
         self.memory = AutoMemory(agent_id, session_id, agent_type="crewai", **kwargs)
@@ -382,7 +326,7 @@ class CrewAIMemory:
         self.memory.record_decision(f"Completed task {task_id}")
 
 class AutoGenMemory:
-    """AutoGen-compatible memory wrapper"""
+    """Thin convenience wrapper; framework compatibility is not validated."""
     
     def __init__(self, agent_id: str, session_id: str, **kwargs):
         self.memory = AutoMemory(agent_id, session_id, agent_type="autogen", **kwargs)
@@ -407,7 +351,7 @@ def shift_agent(memory: AutoMemory, new_session_id: str = None, new_agent_id: st
     return memory.shift_to(new_session_id, new_agent_id)
 
 def backup_all_agents(agent_memories: List[AutoMemory], backup_path: str):
-    """Backup all agent memories to encrypted file"""
+    """Write a plaintext local JSON export; this function does not encrypt it."""
     backup = {
         "timestamp": datetime.now().isoformat(),
         "agents": [m.export_for_handoff() for m in agent_memories]
@@ -450,9 +394,6 @@ if __name__ == "__main__":
     print(f"\n📋 Context for LLM ({len(context)} messages):")
     for msg in context:
         print(f"  {msg['role']}: {msg['content'][:60]}...")
-    
-    # Save explicitly
-    memory.save()
     
     # Show full context
     full = memory.get_full_context()

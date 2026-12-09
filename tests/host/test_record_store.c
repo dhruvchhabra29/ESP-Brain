@@ -342,6 +342,15 @@ static void test_vault(const char *mount)
     assert(vault_index_duplicate(&index_cache, first, duplicate) == 0);
     assert(strcmp(duplicate, second) == 0);
     assert(vault_index_duplicate(&index_cache, other, duplicate) == 0 && duplicate[0] == 0);
+    index_cache.partial = 1;
+    assert(vault_index_duplicate_lookup(&index_cache, &store, first, NULL, NULL, duplicate) == 0);
+    assert(strcmp(duplicate, second) == 0);
+    assert(vault_index_duplicate_lookup(&index_cache, &store, other, NULL, NULL, duplicate) == 0);
+    assert(duplicate[0] == 0);
+    assert(vault_index_duplicate_lookup(&index_cache, &store,
+                                        "ffffffffffffffffffffffffffffffff", NULL, NULL,
+                                        duplicate) == ENOENT);
+    index_cache.partial = 0;
 
     vault_revision_t revision = {
         .page = {"project-a", "storage", "overview"}, .source_id = first,
@@ -479,8 +488,9 @@ static void test_context_pagination(const char *mount)
     record_store_t inbox, wiki;
     assert(store_open_inbox(&inbox, mount) == 0);
     assert(store_open_wiki(&wiki, mount) == 0);
-    char word[24], ids[STORE_SEARCH_SCAN + 4][STORE_ID_LENGTH + 1];
-    for (unsigned i = 0; i < STORE_SEARCH_SCAN + 4; ++i) {
+    enum { CORPUS = STORE_SEARCH_SCAN * 5 + 7 };
+    char word[24], ids[CORPUS][STORE_ID_LENGTH + 1];
+    for (unsigned i = 0; i < CORPUS; ++i) {
         snprintf(word, sizeof(word), "pagination%u", i);
         contribution_t report = {.project_id = "paged-context", .topic = "reports",
             .source_id = word, .contributor = "fixture", .title = "Synthetic report",
@@ -489,26 +499,85 @@ static void test_context_pagination(const char *mount)
         assert(contribution_save(&inbox, &report, ample_space, NULL, NULL, &record, &replayed) == 0);
         strcpy(ids[i], record.id);
     }
-    hits_t later = {0};
-    unsigned next;
-    int more;
-    assert(store_list_ids(&inbox, STORE_SEARCH_SCAN, 1, collect_match, NULL, &later, &next, &more) == 0);
-    assert(later.count == 1);
-    unsigned index = 0;
-    while (index < STORE_SEARCH_SCAN + 4 && strcmp(ids[index], later.ids[0]) != 0) {
-        ++index;
-    }
-    assert(index < STORE_SEARCH_SCAN + 4);
-    snprintf(word, sizeof(word), "pagination%u", index);
+    snprintf(word, sizeof(word), "pagination%u", STORE_SEARCH_SCAN + 3);
     context_query_t query = {.project = "paged-context", .topic = "reports", .keyword = word,
         .budget = 1024, .json = 1};
     char output[1025];
     size_t size;
     assert(context_compile(&inbox, &wiki, &query, NULL, NULL, output, sizeof(output), &size) == 0);
-    assert(strstr(output, later.ids[0]) && strstr(output, word));
+    assert(strstr(output, ids[STORE_SEARCH_SCAN + 3]) && strstr(output, word));
+    snprintf(word, sizeof(word), "pagination%u", CORPUS - 1);
+    query.keyword = word;
+    assert(context_compile(&inbox, &wiki, &query, NULL, NULL, output, sizeof(output), &size) == 0);
+    assert(strstr(output, ids[CORPUS - 1]) && strstr(output, word));
     query.project = "foreign";
     assert(context_compile(&inbox, &wiki, &query, NULL, NULL, output, sizeof(output), &size) == 0);
-    assert(!strstr(output, later.ids[0]) && !strstr(output, word));
+    assert(!strstr(output, ids[CORPUS - 1]) && !strstr(output, word));
+
+    char index_path[192];
+    assert(snprintf(index_path, sizeof(index_path), "%s/.search-v1.idx", inbox.records) > 0);
+    FILE *index = fopen(index_path, "ab");
+    assert(index);
+    assert(fwrite("torn", 1, 4, index) == 4 && fclose(index) == 0);
+    const char *terms[] = {"pagination166"};
+    uint8_t features[128];
+    context_features((const unsigned char *)terms[0], strlen(terms[0]), features);
+    store_search_hit_t indexed[STORE_SEARCH_INDEX_HITS];
+    store_search_stats_t stats;
+    unsigned count;
+    assert(store_search_index_query(&inbox, "paged-context", "reports", NULL, NULL,
+                                   terms, 1, features, NULL, NULL, indexed, &count, &stats) == 0);
+    assert(stats.partial && count && strcmp(indexed[0].id, ids[CORPUS - 1]) == 0);
+
+    const char recovered[] = "indexrecoverytoken";
+    contribution_t recovery = {.project_id = "paged-context", .topic = "reports",
+        .source_id = "index-recovery", .contributor = "fixture", .title = "Index recovery",
+        .source = recovered, .source_size = sizeof(recovered) - 1};
+    store_record_t recovered_record;
+    assert(contribution_save(&inbox, &recovery, ample_space, NULL, NULL,
+                             &recovered_record, &replayed) == 0);
+    query.project = "paged-context";
+    query.keyword = "indexrecoverytoken";
+    assert(context_compile(&inbox, &wiki, &query, NULL, NULL, output, sizeof(output), &size) == 0);
+    assert(strstr(output, recovered_record.id));
+
+    // Simulate a legacy vault with an incompatible old sidecar. Suspend after
+    // a durable batch and leave extra staging bytes from an interrupted write.
+    index = fopen(index_path, "wb");
+    assert(index && fwrite("old", 1, 3, index) == 3 && fclose(index) == 0);
+    store_search_rebuild_t job = {0};
+    assert(store_search_rebuild_step(&inbox, &job, NULL, NULL) == 0);
+    assert(job.offset && !job.complete);
+    unsigned offset = job.offset;
+    store_search_rebuild_close(&job);
+    char staging[192];
+    assert(snprintf(staging, sizeof(staging), "%s.search-v1.stage", inbox.records) > 0);
+    index = fopen(staging, "ab");
+    assert(index && fwrite("torn", 1, 4, index) == 4 && fclose(index) == 0);
+    assert(store_search_rebuild_step(&inbox, &job, NULL, NULL) == 0);
+    assert(job.offset == offset && job.walked == offset);
+    for (unsigned step = 0; step < CORPUS && !job.complete; ++step) {
+        assert(store_search_rebuild_step(&inbox, &job, NULL, NULL) == 0);
+    }
+    assert(job.complete && job.indexed == CORPUS + 1 && !job.rejected);
+    assert(store_search_index_query(&inbox, "paged-context", "reports", NULL, NULL,
+                                   terms, 1, features, NULL, NULL, indexed, &count, &stats) == 0);
+    assert(stats.entries_read == CORPUS + 1 && !stats.partial);
+    assert(count && strcmp(indexed[0].id, ids[CORPUS - 1]) == 0);
+    // Removing a canonical synthetic record must hide it even before the
+    // stale shortlist entry is replaced by a rebuilt index.
+    char deleted[192], moved[192];
+    assert(snprintf(deleted, sizeof(deleted), "%s/%s", inbox.records, recovered_record.id) > 0);
+    assert(snprintf(moved, sizeof(moved), "%s/moved-report", mount) > 0);
+    assert(rename(deleted, moved) == 0);
+    assert(context_compile(&inbox, &wiki, &query, NULL, NULL, output, sizeof(output), &size) == 0);
+    assert(!strstr(output, recovered_record.id));
+    assert(store_search_rebuild_restart(&inbox, &job) == 0);
+    for (unsigned step = 0; step < CORPUS && !job.complete; ++step) {
+        assert(store_search_rebuild_step(&inbox, &job, NULL, NULL) == 0);
+    }
+    assert(job.complete && job.indexed == CORPUS && !job.rejected);
+    store_search_rebuild_close(&job);
 }
 
 static void test_health_cache(const char *mount)
@@ -537,7 +606,8 @@ static void test_health_cache(const char *mount)
     context_query_t exact = {.project = "health", .topic = "testing", .source_id = source.id,
         .budget = 1024, .json = 1};
     assert(context_compile(&inbox, &wiki, &exact, NULL, NULL, package, sizeof(package), &length) == 0);
-    assert(strstr(package, "exact-inbox") && strstr(package, source.id));
+    assert(strstr(package, "exact-source-lineage") && strstr(package, source.id) &&
+           strstr(package, page.id));
     exact.project = "foreign";
     assert(context_compile(&inbox, &wiki, &exact, NULL, NULL, package, sizeof(package), &length) == ENOENT);
     exact.project = "health";

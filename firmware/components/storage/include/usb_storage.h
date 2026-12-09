@@ -76,6 +76,7 @@ typedef struct {
 } storage_scope_t;
 
 typedef struct {
+    uint32_t parse_us, frame_us;
     storage_scope_t scope;
     guard_client_t client;
     char contributor[CONTRIBUTION_ID_LIMIT + 1];

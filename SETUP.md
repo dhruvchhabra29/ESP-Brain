@@ -1,210 +1,77 @@
-# AGENTS.md — Auto-Setup for ESP Brain
+# ESP Brain setup
 
-This file tells AI agents how to set up and use ESP Brain in any project.
+ESP Brain firmware and host clients are under active development. Review [README.md](README.md), [tests/RELEASE.md](tests/RELEASE.md), and [RELEASE_REPORT.md](RELEASE_REPORT.md) for current status.
 
----
+**Current Release:** v0.1.0-alpha (Genesis) — Experimental Alpha
 
-## One-Line Setup for Any Project
+The standalone `brain_agent_memory.py` helper does not yet restore persisted ESP memory.
 
-```bash
-curl -sSL https://raw.githubusercontent.com/dhruvchhabra29/ESP-Brain/main/scripts/quick_setup.sh | bash
+## Requirements
+
+- ESP32-S3 N16R8 with supported USB-host power and wiring.
+- Spare FAT32 drive for synthetic tests.
+- ESP-IDF v5.5.6 and Python 3.9 or newer.
+
+## Build and Test
+
+Activate ESP-IDF and run these commands from the repository root:
+
+```sh
+. /path/to/esp-idf/export.sh
+idf.py -C firmware set-target esp32s3
+idf.py -C firmware build
+sh tests/host/run.sh
+sh tests/host/run_inference.sh "$IDF_PATH"
+python3 -m pip install -r clients/requirements.txt
+python3 -m unittest discover -s tests/host -p 'test_*.py'
 ```
 
-Or manually:
+To flash, first select the board's actual serial port and use a spare drive:
 
-```bash
-# 1. Copy the single memory file into your project
-curl -O https://raw.githubusercontent.com/dhruvchhabra29/ESP-Brain/main/brain_agent_memory.py
-
-# 2. Install dependency (if not using mock mode)
-pip install pyserial
-
-# 3. Use it!
-python -c "
-from brain_agent_memory import create_memory
-m = create_memory('my-agent', mock=True)
-m.add_user_message('Hello ESP Brain!')
-print(m.get_context())
-"
+```sh
+idf.py -C firmware -p PORT flash
+python3 tests/hardware/vault_workflow.py --port PORT
 ```
 
----
+## Scoped host clients
 
-## Full Setup (With Hardware)
+See [clients/README.md](clients/README.md) for TLS certificate setup, scoped credentials, reviewed report contributions, backup tools and MCP use. Commercial assistant history must be exported through supported features and selected by the user. The clients do not collect complete histories automatically.
 
-### Prerequisites
-- ESP32-S3 board (~$15) + USB-C cable
-- Python 3.9+
-- `git` and `curl`
+## Platform notes
 
-### Automated Setup Script
+ESP-IDF installation and shell commands in this guide target macOS/Linux shells. Windows users need an ESP-IDF Windows environment or WSL2 with USB serial forwarding configured. Choose a platform-specific COM or serial device for flashing and hardware tests. Bash setup scripts are not native Windows installers.
 
-```bash
-# Download and run the full setup
-git clone https://github.com/dhruvchhabra29/ESP-Brain
-cd ESP-Brain
-./scripts/full_setup.sh
+The live FAT32 vault is plaintext by default. Optional sealed storage and encrypted host snapshots require their separate keys and recovery checks. Keep credentials, keys and personal data outside the repository. The WireGuard component is currently a stub.
+
+## Release Artifacts
+
+Pre-built firmware binaries for v0.1.0-alpha are available in the [GitHub Release](https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v0.1.0-alpha):
+
+- `bootloader.bin` — SHA256: `91b0825e8488f85bb1b9d4e6b43182cfff51565cde9ae248a66b238a3e319bbc`
+- `partition-table.bin` — SHA256: `36fbc1880aad4586b2b718476fe6fbcba0a6c8fa255588f365bbf0e9970aca44`
+- `esp_brain.bin` — SHA256: `a15b6de88b9a85d5ab52a2155788aad58e094d2a3b55ead3e618a4ebf7644115`
+
+## Release Verification
+
+```sh
+# Verify checksums
+sha256sum bootloader.bin partition-table.bin esp_brain.bin
 ```
 
-The script will:
-1. Install ESP-IDF (build system for ESP32)
-2. Install Python dependencies
-3. Build the firmware
-4. Flash it to your ESP32 (prompts for USB port)
-5. Verify it works with a quick test
+### Flash with Pre-built Binaries
 
-### Manual Steps (If Automated Fails)
-
-```bash
-# 1. Install ESP-IDF
-mkdir -p ~/esp && cd ~/esp
-git clone --recursive https://github.com/espressif/esp-idf.git -b v5.5.6
-cd esp-idf && ./install.sh esp32s3
-source ./export.sh
-
-# 2. Build firmware
-cd /path/to/ESP-Brain/firmware
-idf.py -B build set-target esp32s3
-idf.py build
-
-# 3. Flash (replace PORT with your USB port, e.g., /dev/ttyUSB0 or COM3)
-idf.py -p PORT flash
-
-# 4. Test
-python tests/hardware/vault_workflow.py --port PORT
+```sh
+esptool.py --chip esp32s3 --port /dev/ttyUSB0 --baud 921600 \
+  write_flash --flash_mode dio --flash_freq 80m --flash_size 16MB \
+  0x0 bootloader.bin \
+  0x10000 esp_brain.bin \
+  0x8000 partition-table.bin
 ```
 
----
+### Verify After Flash
 
-## Using ESP Brain in Your Agents
-
-### Minimal Import (One File)
-
-```python
-# Just copy brain_agent_memory.py to your project
-from brain_agent_memory import create_memory
-
-# Create memory for your agent
-memory = create_memory(
-    agent_id="researcher-001",
-    session_id="session-001",
-    mock=False  # Set True to test without hardware
-)
-
-# Use naturally
-memory.add_user_message("Research quantum computing")
-memory.add_assistant_message("Quantum computing uses qubits...")
-memory.add_tool_call("search", {"query": "quantum algorithms"}, "10 papers found")
-memory.record_decision("Use Qiskit for simulation", "Best Python support")
-
-# Get context for LLM
-context = memory.get_context(max_messages=20)
+```sh
+esptool.py --chip esp32s3 --port /dev/ttyUSB0 --baud 921600 \
+  read_flash 0x00000 20528 bootloader_readback.bin
+sha256sum bootloader.bin bootloader_readback.bin
 ```
-
-### Shift Between Sessions/Agents (One Line!)
-
-```python
-# Same agent, new session
-new_session = memory.shift_to("session-002")
-
-# Different agent type (e.g., researcher → coder)
-coder = memory.shift_to("session-003", "coder-agent")
-
-# All context preserved: messages, decisions, facts, tool calls, tags
-```
-
-### Framework Integrations
-
-```python
-# LangChain
-from brain_agent_memory import LangChainMemory
-memory = LangChainMemory("agent", "session", mock=False)
-
-# CrewAI
-from brain_agent_memory import CrewAIMemory
-memory = CrewAIMemory("agent", "session", mock=False)
-
-# AutoGen
-from brain_agent_memory import AutoGenMemory
-memory = AutoGenMemory("agent", "session", mock=False)
-```
-
----
-
-## Key Concepts (Simple Terms)
-
-| Concept | What It Means |
-|---------|---------------|
-| **Agent ID** | Name for your AI (e.g., "researcher", "coder") |
-| **Session ID** | Conversation instance (e.g., "session-001") |
-| **Mock Mode** | Test without hardware — uses local file |
-| **Shift** | Move all memory to new session/agent in one call |
-| **Checkpoint** | Automatic save point you can restore from |
-
----
-
-## Hardware Commands
-
-```bash
-# Start private Wi-Fi hotspot (share memory between computers)
-python brain.py --hotspot
-
-# Search all memories
-python brain.py --find "keyword"
-
-# AI summarizes everything
-python brain.py --summary
-
-# Interactive chat with your brain
-python brain.py
-```
-
----
-
-## Troubleshooting
-
-| Problem | Fix |
-|---------|-----|
-| "Port not found" | Run `ls /dev/tty*` (Mac/Linux) or check Device Manager (Windows) |
-| "Permission denied" | `sudo usermod -a -G dialout $USER` (Linux), re-login |
-| "Module not found" | `pip install pyserial` |
-| Hardware not responding | Hold BOOT button while pressing RESET, then try flash again |
-
----
-
-## For Contributors
-
-### Run Tests
-
-```bash
-# Host tests (no hardware needed)
-./tests/host/run.sh
-
-# Hardware tests (ESP32 connected)
-python tests/hardware/vault_workflow.py --port PORT
-python tests/hardware/nim_probe.py --port PORT
-```
-
-### Build & Flash
-
-```bash
-cd firmware
-idf.py build
-idf.py -p PORT flash
-```
-
-### Code Style
-
-- C: ESP-IDF style (clang-format)
-- Python: Black, type hints required
-- Commit messages: Conventional Commits
-
----
-
-## License
-
-Apache 2.0 — Free for personal and commercial use.
-
----
-
-**Need help?** Open an issue at https://github.com/dhruvchhabra29/ESP-Brain/issues

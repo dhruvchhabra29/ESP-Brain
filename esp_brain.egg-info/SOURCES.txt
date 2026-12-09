@@ -2,6 +2,7 @@ LICENSE
 NOTICE
 README.md
 pyproject.toml
+./clients/__init__.py
 ./clients/brainlink.py
 ./clients/chatgpt_import.py
 ./clients/claude_integration.py
@@ -17,6 +18,7 @@ pyproject.toml
 ./clients/report.py
 ./clients/snapshot.py
 ./clients/vault_key.py
+clients/__init__.py
 clients/brainlink.py
 clients/chatgpt_import.py
 clients/claude_integration.py

@@ -38,6 +38,9 @@ int vault_index_rebuild(vault_index_t *index, record_store_t *inbox,
                         store_guard_t guard, void *context);
 int vault_index_duplicate(const vault_index_t *index, const char *id,
                           char duplicate[STORE_ID_LENGTH + 1]);
+int vault_index_duplicate_lookup(const vault_index_t *index, record_store_t *inbox, const char *id,
+                                store_guard_t guard, void *context,
+                                char duplicate[STORE_ID_LENGTH + 1]);
 int vault_wiki_save(record_store_t *wiki, record_store_t *inbox, const vault_revision_t *revision,
                     store_space_t space, store_guard_t guard, void *context,
                     store_record_t *record, int *replayed);
@@ -52,6 +55,11 @@ int vault_wiki_evidence(record_store_t *inbox, const store_record_t *revision,
                         const unsigned char *metadata, const char *project, const char *topic,
                         char source[STORE_ID_LENGTH + 1], char parent[STORE_ID_LENGTH + 1],
                         char date[11]);
+
+int vault_wiki_evidence_for(record_store_t *inbox, const store_record_t *revision,
+                            const unsigned char *metadata, const char *project, const char *topic,
+                            const char *expected_source, char source[STORE_ID_LENGTH + 1],
+                            char parent[STORE_ID_LENGTH + 1], char date[11]);
 
 int vault_vector_index_rebuild(vector_index_t *index, record_store_t *inbox,
                                store_guard_t guard, void *context);

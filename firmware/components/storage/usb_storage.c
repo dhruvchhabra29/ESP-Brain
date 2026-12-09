@@ -47,6 +47,7 @@ typedef struct {
     unsigned generation;
     unsigned offset;
     int64_t expires;
+    uint32_t auth_us;
     char id[STORE_ID_LENGTH + 1];
     storage_scope_t scope;
     guard_client_t client;
@@ -95,6 +96,11 @@ static record_store_t keeper_jobs;
 static record_store_t cache;
 static char context_output[CONTEXT_MAX_BUDGET + 1];
 static vault_index_t source_index;
+static store_search_rebuild_t search_rebuild;
+static int search_rebuild_error;
+static int64_t search_rebuild_at;
+
+
 static guard_db_t clients;
 static bool clients_ready;
 static storage_upload_t upload;
@@ -179,6 +185,7 @@ static bool unmount_volume(void)
 {
     atomic_fetch_add(&generation, 1);
     source_index.valid = 0;
+    store_search_rebuild_close(&search_rebuild);
     keeper_ready = false;
     cache_ready = false;
     encrypted_volume = false;
@@ -223,11 +230,27 @@ static int media_guard(void *context)
         ? ENODEV : 0;
 }
 
+static int reset_inbox_backfill(void)
+{
+    if (encrypted_volume) {
+        return 0;
+    }
+    search_rebuild_error = store_search_rebuild_restart(&inbox, &search_rebuild);
+    search_rebuild_at = esp_timer_get_time() + 2000000;
+    return search_rebuild_error;
+}
+
 static int recover_collection(record_store_t *collection, const char *label)
 {
     unsigned recovered, retained;
     int result = store_recover(collection, media_guard, NULL, &recovered, &retained);
     ESP_LOGI(TAG, "%s recovery promoted=%u retained=%u", label, recovered, retained);
+    if (collection == &inbox && recovered) {
+        int reset = reset_inbox_backfill();
+        if (reset) {
+            return reset;
+        }
+    }
     if (result == EAGAIN) {
         ESP_LOGW(TAG, "Recovery scan limit reached; pending records remain on disk");
         return 0;
@@ -272,6 +295,9 @@ static int open_and_recover(record_store_t *collection, int (*open)(record_store
     int result = open(collection, MOUNT_PATH);
     if (!result) {
         collection->vault_key = encrypted_volume ? vault_key : NULL;
+        // ESP-IDF v5.5.6 FAT VFS maps f_rename's destination collision to
+        // EEXIST. Avoid looking up the same destination again before rename.
+        collection->rename_noreplace = 1;
         result = recover_collection(collection, name);
     }
     return result;
@@ -326,6 +352,8 @@ static void mount_volume(const unsigned char *key)
     cache_ready = !result;
 
     atomic_fetch_add(&generation, 1);
+    search_rebuild_error = 0;
+    search_rebuild_at = esp_timer_get_time() + 2000000;
     transition(READY);
 }
 
@@ -422,14 +450,45 @@ static int select_scope(const store_record_t *record, const unsigned char *metad
            (!request->scope.topic[0] || strcmp(topic, request->scope.topic) == 0);
 }
 
-static int save_report(const contribution_t *report)
+static int save_report(const contribution_t *report, request_t *request)
 {
     // A failed receipt can still leave a committed bundle.
     source_index.valid = 0;
     store_record_t record;
-    int replayed;
-    int result = contribution_save(&inbox, report, available_bytes, media_guard,
-                                   NULL, &record, &replayed);
+    int replayed = 0;
+    int64_t started = esp_timer_get_time();
+    store_io_stats_reset();
+    int result = search_rebuild.complete ? 0 : reset_inbox_backfill();
+    int64_t ready = esp_timer_get_time();
+    if (!result) {
+        result = contribution_save(&inbox, report, available_bytes, request_guard,
+                                   request, &record, &replayed);
+    }
+    store_io_stats_t io;
+    store_io_stats_read(&io);
+    ESP_LOGI(TAG, "INTAKE_IO lookup_us=%llu validation_us=%llu space_us=%llu read_us=%llu write_us=%llu sync_us=%llu index_us=%llu index_sync_us=%llu crypto_us=%llu provenance_us=%llu reads=%u writes=%u syncs=%u index_syncs=%u",
+             (unsigned long long)io.lookup_us, (unsigned long long)io.validation_us,
+             (unsigned long long)io.space_us, (unsigned long long)io.read_us,
+             (unsigned long long)io.write_us, (unsigned long long)io.sync_us,
+             (unsigned long long)io.index_us, (unsigned long long)io.index_sync_us,
+             (unsigned long long)io.crypto_us, (unsigned long long)io.provenance_us,
+             io.file_opens, io.write_opens, io.sync_calls, io.index_sync_calls);
+    ESP_LOGI(TAG, "INTAKE_JOURNAL create_us=%llu promote_us=%llu verify_us=%llu index_flush_us=%llu available_bytes=%llu",
+             (unsigned long long)io.create_us, (unsigned long long)io.promote_us,
+             (unsigned long long)io.verify_us, (unsigned long long)io.index_flush_us,
+             (unsigned long long)io.available_bytes);
+    ESP_LOGI(TAG, "INTAKE result=%d replay=%d parse_us=%lu frame_us=%lu auth_us=%lu queue_us=%lld reset_us=%lld service_us=%lld queue=%u heap=%u heap_min=%u heap_largest=%u psram=%u psram_min=%u psram_largest=%u",
+             result, replayed, (unsigned long)upload.parse_us, (unsigned long)upload.frame_us,
+             (unsigned long)request->auth_us,
+             (long long)(started - request->expires + COMMAND_EXPIRY_US - request->auth_us),
+             (long long)(ready - started), (long long)(esp_timer_get_time() - started),
+             (unsigned)uxQueueMessagesWaiting(requests),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     if (!result && !media_guard(NULL)) {
         printf("%s %s %s %zu\n", replayed ? "INBOX_REPLAY" : "INBOX_SAVED",
                record.id, record.sha256, record.size);
@@ -831,7 +890,11 @@ static int storage_exchange(request_t *request)
         report.contributor = access->client.client;
         report.topic = query.topic;
         source_index.valid = 0;
-        result = contribution_save(&inbox, &report, available_bytes, request_guard, request, &record, &replayed);
+        result = search_rebuild.complete ? 0 : reset_inbox_backfill();
+        if (!result) {
+            result = contribution_save(&inbox, &report, available_bytes, request_guard,
+                                       request, &record, &replayed);
+        }
         return result ? result : access_receipt(&io, &record, replayed);
     }
     case ACCESS_READ:
@@ -882,6 +945,14 @@ static void run_request(request_t *request)
         return;
     }
     if (request->command == STORAGE_STATUS) {
+        if (state == READY) {
+            printf("SEARCH_INDEX status=%s scanned=%lu indexed=%lu rejected=%lu error=%d\n",
+                   encrypted_volume ? "sealed" : search_rebuild_error ? "partial-error" :
+                   search_rebuild.complete ? (search_rebuild.rejected ? "rebuilt-with-rejections" : "rebuilt") :
+                   "backfilling", (unsigned long)search_rebuild.offset,
+                   (unsigned long)search_rebuild.indexed, (unsigned long)search_rebuild.rejected,
+                   search_rebuild_error);
+        }
         printf("STATE %s\n", state_names[state]);
         return;
     }
@@ -916,8 +987,12 @@ static void run_request(request_t *request)
         update_client(request);
         return;
     }
-    if (is_client_request(request->command) && !authorized_client(request)) {
-        return;
+    if (is_client_request(request->command)) {
+        int64_t started = esp_timer_get_time();
+        if (!authorized_client(request)) {
+            return;
+        }
+        request->auth_us = (uint32_t)(esp_timer_get_time() - started);
     }
     if (request->generation != atomic_load(&generation) || media_guard(NULL) ||
         (state != READY && request->command != STORAGE_MOUNT)) {
@@ -988,7 +1063,7 @@ static void run_request(request_t *request)
             .source = source,
             .source_size = sizeof(source) - 1,
         };
-        result = save_report(&report);
+        result = save_report(&report, request);
         break;
     }
     case STORAGE_INBOX_ADD:
@@ -1000,7 +1075,7 @@ static void run_request(request_t *request)
             .created_at = upload.created[0] ? upload.created : NULL,
             .evidence_date = upload.evidence[0] ? upload.evidence : NULL,
         };
-        result = save_report(&report);
+        result = save_report(&report, request);
         break;
     }
     case STORAGE_WIKI_ADD:
@@ -1059,7 +1134,8 @@ static void run_request(request_t *request)
         }
         char duplicate[STORE_ID_LENGTH + 1];
         if (!result) {
-            result = vault_index_duplicate(&source_index, request->id, duplicate);
+            result = vault_index_duplicate_lookup(&source_index, &inbox, request->id,
+                                                  request_guard, request, duplicate);
         }
         if (!result && !media_guard(NULL)) {
             printf("DUPLICATE %s\n", duplicate[0] ? duplicate : "-");
@@ -1173,8 +1249,22 @@ static void storage_worker(void *arg)
                 atomic_store(&upload_busy, false);
             }
         }
+        if (state == READY && search_rebuild.complete && inbox.search_needs_rebuild) {
+            (void)reset_inbox_backfill();
+        }
+        if (state == READY && !encrypted_volume && !search_rebuild.complete &&
+            !uxQueueMessagesWaiting(requests) && esp_timer_get_time() >= search_rebuild_at) {
+            search_rebuild_error = store_search_rebuild_step(&inbox, &search_rebuild, media_guard, NULL);
+            search_rebuild_at = esp_timer_get_time() + (search_rebuild_error ? 5000000 : 20000);
+        }
         if (state == READY && keeper_ready && esp_timer_get_time() >= keeper_at) {
+            int64_t started = esp_timer_get_time();
             maintain_queue();
+            int64_t duration = esp_timer_get_time() - started;
+            if (duration >= 500000) {
+                ESP_LOGI(TAG, "KEEPER_SLICE elapsed_us=%lld queue=%u", (long long)duration,
+                         (unsigned)uxQueueMessagesWaiting(requests));
+            }
             keeper_at = esp_timer_get_time() + KEEPER_INTERVAL_US;
         }
     }

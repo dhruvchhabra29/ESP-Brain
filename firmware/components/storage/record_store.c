@@ -1,4 +1,5 @@
 #include "record_store.h"
+#include "contribution.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -11,6 +12,7 @@
 
 #if defined(ESP_PLATFORM)
 #include "mbedtls/sha256.h"
+#include "esp_timer.h"
 #include "vault_encryption.h"
 #elif defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
@@ -21,6 +23,482 @@
 #define MANIFEST_LIMIT 320
 #define PATH_LIMIT 184
 #define RECOVERY_SCAN_LIMIT 4096
+#define SEARCH_INDEX_TOKEN_LIMIT 64
+
+static const unsigned char search_index_header[STORE_SEARCH_INDEX_HEADER_SIZE] = {
+    'E', 'B', 'S', 'I', 1, 0, 0, 0
+};
+static store_io_stats_t record_io_stats;
+
+static uint64_t io_now(void)
+{
+#ifdef ESP_PLATFORM
+    return (uint64_t)esp_timer_get_time();
+#else
+    return 0;
+#endif
+}
+
+static int sync_file(FILE *file, int index)
+{
+    uint64_t started = io_now();
+    int result = fsync(fileno(file));
+    if (index) {
+        record_io_stats.index_sync_us += io_now() - started;
+        ++record_io_stats.index_sync_calls;
+    } else {
+        record_io_stats.sync_us += io_now() - started;
+        ++record_io_stats.sync_calls;
+    }
+    return result;
+}
+
+void store_io_stats_reset(void)
+{
+    memset(&record_io_stats, 0, sizeof(record_io_stats));
+}
+
+void store_io_stats_read(store_io_stats_t *stats)
+{
+    if (stats) {
+        *stats = record_io_stats;
+    }
+}
+
+static uint32_t search_crc32(const unsigned char *data, size_t size)
+{
+    static const uint32_t nibble[16] = {
+        0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
+        0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+        0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
+    };
+    uint32_t crc = UINT32_C(0xffffffff);
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        crc = (crc >> 4) ^ nibble[crc & 15];
+        crc = (crc >> 4) ^ nibble[crc & 15];
+    }
+    return ~crc;
+}
+
+static uint32_t search_hash(const unsigned char *data, size_t size)
+{
+    uint32_t hash = UINT32_C(2166136261);
+    for (size_t i = 0; i < size; ++i) {
+        unsigned char value = data[i];
+        if (value >= 'A' && value <= 'Z') {
+            value = (unsigned char)(value + ('a' - 'A'));
+        }
+        hash = (hash ^ value) * UINT32_C(16777619);
+    }
+    return hash ? hash : 1;
+}
+
+static int search_term_character(unsigned char value)
+{
+    if (value >= 'A' && value <= 'Z') {
+        value = (unsigned char)(value + ('a' - 'A'));
+    }
+    return (value >= 'a' && value <= 'z') || (value >= '0' && value <= '9') ||
+           value == '-' || value == '_';
+}
+
+static void search_features(const unsigned char *text, size_t size, uint8_t bins[128])
+{
+    unsigned first = ' ', second = ' ';
+    memset(bins, 0, 128);
+    for (size_t i = 0; i <= size; ++i) {
+        unsigned current = i < size && search_term_character(text[i]) ? text[i] : ' ';
+        if (current >= 'A' && current <= 'Z') {
+            current += 'a' - 'A';
+        }
+        if (current == ' ' && second == ' ') {
+            continue;
+        }
+        unsigned bucket = (first * 109 + second * 43 + current * 31) % 128;
+        if (bins[bucket] < 4) {
+            ++bins[bucket];
+        }
+        first = second;
+        second = current;
+    }
+}
+
+static int search_index_path(const record_store_t *store, char path[PATH_LIMIT])
+{
+    int size = snprintf(path, PATH_LIMIT, "%s/.search-v1.idx", store->records);
+    return size < 0 || size >= PATH_LIMIT ? ENAMETOOLONG : 0;
+}
+
+static int valid_search_slug(const char *slug, size_t capacity, int optional)
+{
+    if (!slug || strnlen(slug, capacity) == capacity) {
+        return 0;
+    }
+    return (optional && !*slug) ||
+           (*slug && strlen(slug) <= 48 &&
+            strspn(slug, "abcdefghijklmnopqrstuvwxyz0123456789-_") == strlen(slug));
+}
+
+static void search_put32(unsigned char *output, uint32_t value)
+{
+    output[0] = (unsigned char)(value >> 24);
+    output[1] = (unsigned char)(value >> 16);
+    output[2] = (unsigned char)(value >> 8);
+    output[3] = (unsigned char)value;
+}
+
+static uint32_t search_get32(const unsigned char *input)
+{
+    return ((uint32_t)input[0] << 24) | ((uint32_t)input[1] << 16) |
+           ((uint32_t)input[2] << 8) | input[3];
+}
+
+static unsigned search_nibble(const unsigned char *features, unsigned index)
+{
+    unsigned char byte = features[index / 2];
+    return index & 1 ? byte >> 4 : byte & 0x0f;
+}
+
+static int flush_search_index(FILE *file)
+{
+    uint64_t started = io_now();
+    int result = fflush(file);
+    record_io_stats.index_flush_us += io_now() - started;
+    return result;
+}
+
+static int search_index_add_at(const char *path, const char *id, const char *project,
+                               const char *topic, const char *evidence_date,
+                               const unsigned char *body, size_t size, int replayed)
+{
+    int error = 0;
+    FILE *file = fopen(path, "r+b");
+    if (!file && errno == ENOENT) {
+        file = fopen(path, "w+b");
+        if (!file) {
+            return errno;
+        }
+        if (fwrite(search_index_header, 1, sizeof(search_index_header), file) != sizeof(search_index_header) ||
+            flush_search_index(file) != 0 || sync_file(file, 1) != 0) {
+            error = errno ? errno : EIO;
+            fclose(file);
+            return error;
+        }
+    } else if (!file) {
+        return errno;
+    }
+
+    unsigned char header[STORE_SEARCH_INDEX_HEADER_SIZE];
+    if (fseek(file, 0, SEEK_SET) != 0 || fread(header, 1, sizeof(header), file) != sizeof(header) ||
+        memcmp(header, search_index_header, sizeof(header)) != 0) {
+        fclose(file);
+        return EILSEQ;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) {
+        error = errno;
+        fclose(file);
+        return error;
+    }
+    long end = ftell(file);
+    if (end < STORE_SEARCH_INDEX_HEADER_SIZE) {
+        fclose(file);
+        return EILSEQ;
+    }
+    long complete_end = STORE_SEARCH_INDEX_HEADER_SIZE +
+        ((end - STORE_SEARCH_INDEX_HEADER_SIZE) / STORE_SEARCH_INDEX_ENTRY_SIZE) * STORE_SEARCH_INDEX_ENTRY_SIZE;
+    if (complete_end != end && ftruncate(fileno(file), complete_end) != 0) {
+        error = errno;
+        fclose(file);
+        return error;
+    }
+    if (complete_end > STORE_SEARCH_INDEX_HEADER_SIZE) {
+        unsigned char previous[STORE_SEARCH_INDEX_ENTRY_SIZE];
+        if (fseek(file, complete_end - STORE_SEARCH_INDEX_ENTRY_SIZE, SEEK_SET) != 0 ||
+            fread(previous, 1, sizeof(previous), file) != sizeof(previous) ||
+            search_crc32(previous, STORE_SEARCH_INDEX_ENTRY_SIZE - 4) != search_get32(previous + STORE_SEARCH_INDEX_ENTRY_SIZE - 4)) {
+            fclose(file);
+            return EILSEQ;
+        }
+    }
+    if (replayed) {
+        unsigned char existing[STORE_SEARCH_INDEX_ENTRY_SIZE];
+        if (fseek(file, STORE_SEARCH_INDEX_HEADER_SIZE, SEEK_SET) != 0) {
+            fclose(file);
+            return errno;
+        }
+        for (long offset = STORE_SEARCH_INDEX_HEADER_SIZE; offset < complete_end;
+             offset += STORE_SEARCH_INDEX_ENTRY_SIZE) {
+            if (fread(existing, 1, sizeof(existing), file) != sizeof(existing)) {
+                fclose(file);
+                return EIO;
+            }
+            if (search_crc32(existing, sizeof(existing) - 4) !=
+                search_get32(existing + sizeof(existing) - 4)) {
+                fclose(file);
+                return EILSEQ;
+            }
+            if (memcmp(existing, id, STORE_ID_LENGTH) == 0) {
+                fclose(file);
+                return 0;
+            }
+        }
+    }
+
+    unsigned char entry[STORE_SEARCH_INDEX_ENTRY_SIZE] = {0};
+    memcpy(entry, id, STORE_ID_LENGTH);
+    memcpy(entry + 32, project, strlen(project));
+    memcpy(entry + 81, topic, strlen(topic));
+    if (evidence_date) {
+        memcpy(entry + 130, evidence_date, 10);
+    }
+    uint8_t bins[128];
+    search_features(body, size, bins);
+    for (unsigned i = 0; i < 128; i += 2) {
+        entry[141 + i / 2] = (unsigned char)(bins[i] | (bins[i + 1] << 4));
+    }
+    uint32_t terms[SEARCH_INDEX_TOKEN_LIMIT];
+    unsigned term_count = 0;
+    int overflow = 0;
+    size_t at = 0;
+    while (at < size) {
+        while (at < size && !search_term_character(body[at])) {
+            ++at;
+        }
+        size_t start = at;
+        while (at < size && search_term_character(body[at])) {
+            ++at;
+        }
+        if (start == at) {
+            continue;
+        }
+        uint32_t hash = search_hash(body + start, at - start);
+        unsigned i = 0;
+        while (i < term_count && terms[i] != hash) {
+            ++i;
+        }
+        if (i == term_count) {
+            if (term_count < SEARCH_INDEX_TOKEN_LIMIT) {
+                terms[term_count++] = hash;
+            } else {
+                overflow = 1;
+            }
+        }
+    }
+    entry[205] = (unsigned char)term_count;
+    entry[206] = 0;
+    entry[206] = (unsigned char)overflow;
+    for (unsigned i = 0; i < term_count; ++i) {
+        search_put32(entry + 207 + i * 4, terms[i]);
+    }
+    search_put32(entry + STORE_SEARCH_INDEX_ENTRY_SIZE - 4,
+                 search_crc32(entry, STORE_SEARCH_INDEX_ENTRY_SIZE - 4));
+    if (fseek(file, 0, SEEK_END) != 0 || fwrite(entry, 1, sizeof(entry), file) != sizeof(entry) ||
+        flush_search_index(file) != 0 || sync_file(file, 1) != 0) {
+        error = errno ? errno : EIO;
+    }
+    if (fclose(file) != 0 && !error) {
+        error = errno;
+    }
+    return error;
+}
+
+int store_search_index_add(record_store_t *store, const char *id, const char *project,
+                           const char *topic, const char *evidence_date,
+                           const unsigned char *body, size_t size, int replayed)
+{
+    if (!store || !store->has_provenance || !store_valid_id(id) ||
+        !valid_search_slug(project, 49, 0) || !valid_search_slug(topic, 49, 1) ||
+        !body || size > STORE_NOTE_LIMIT || !contribution_valid_date(evidence_date)) {
+        return EINVAL;
+    }
+#ifdef ESP_PLATFORM
+    if (store->vault_key) {
+        return ENOTSUP;
+    }
+#endif
+    char path[PATH_LIMIT];
+    int error = search_index_path(store, path);
+    if (!error) {
+        uint64_t started = io_now();
+        error = search_index_add_at(path, id, project, topic, evidence_date, body, size, replayed);
+        record_io_stats.index_us += io_now() - started;
+    }
+    if (error) {
+        store->search_needs_rebuild = 1;
+    }
+    return error;
+}
+
+static int search_hit_before(const store_search_hit_t *left, const store_search_hit_t *right)
+{
+    if (left->score != right->score) {
+        return left->score > right->score;
+    }
+    int date = strcmp(left->evidence_date, right->evidence_date);
+    return date ? date > 0 : strcmp(left->id, right->id) < 0;
+}
+
+int store_search_index_query(record_store_t *store, const char *project, const char *topic,
+                             const char *from_date, const char *to_date,
+                             const char *const *terms, unsigned term_count,
+                             const uint8_t query_features[128], store_guard_t guard,
+                             void *context, store_search_hit_t hits[STORE_SEARCH_INDEX_HITS],
+                             unsigned *count, store_search_stats_t *stats)
+{
+    if (!store || !store->has_provenance || !valid_search_slug(project, 49, 0) ||
+        !valid_search_slug(topic ? topic : "", 49, 1) || term_count > 4 ||
+        (term_count && !terms) || !query_features || !hits || !count || !stats ||
+        !contribution_valid_date(from_date) || !contribution_valid_date(to_date)) {
+        return EINVAL;
+    }
+#ifdef ESP_PLATFORM
+    if (store->vault_key) {
+        return ENOTSUP;
+    }
+#endif
+    memset(stats, 0, sizeof(*stats));
+    *count = 0;
+    uint32_t term_hashes[4] = {0};
+    for (unsigned i = 0; i < term_count; ++i) {
+        if (!store_valid_keyword(terms[i])) {
+            return EINVAL;
+        }
+        term_hashes[i] = search_hash((const unsigned char *)terms[i], strlen(terms[i]));
+    }
+    char path[PATH_LIMIT];
+    int error = search_index_path(store, path);
+    if (error) {
+        return error;
+    }
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        if (errno == ENOENT) {
+            store->search_needs_rebuild = 1;
+        }
+        return errno;
+    }
+    // Sequential sidecar reads benefit from multi-sector VFS requests.
+    // The stream remains functional if libc cannot allocate this buffer.
+    (void)setvbuf(file, NULL, _IOFBF, 4096);
+    unsigned char header[STORE_SEARCH_INDEX_HEADER_SIZE];
+    ++stats->file_opens;
+    size_t header_bytes = fread(header, 1, sizeof(header), file);
+    stats->bytes_read += header_bytes;
+    if (header_bytes != sizeof(header) ||
+        memcmp(header, search_index_header, sizeof(header)) != 0) {
+        fclose(file);
+        store->search_needs_rebuild = 1;
+        return EILSEQ;
+    }
+    unsigned char entry[STORE_SEARCH_INDEX_ENTRY_SIZE];
+    while (1) {
+        if (guard && (error = guard(context)) != 0) {
+            break;
+        }
+        size_t bytes = fread(entry, 1, sizeof(entry), file);
+        stats->bytes_read += bytes;
+        if (!bytes) {
+            if (ferror(file)) {
+                error = EIO;
+            }
+            break;
+        }
+        if (bytes != sizeof(entry)) {
+            stats->partial = 1;
+            break;
+        }
+        if (search_crc32(entry, sizeof(entry) - 4) != search_get32(entry + sizeof(entry) - 4)) {
+            error = EILSEQ;
+            break;
+        }
+        ++stats->entries_read;
+        char entry_project[49], entry_topic[49], entry_date[11];
+        memcpy(entry_project, entry + 32, 49);
+        memcpy(entry_topic, entry + 81, 49);
+        memcpy(entry_date, entry + 130, 11);
+        char entry_id[STORE_ID_LENGTH + 1];
+        memcpy(entry_id, entry, STORE_ID_LENGTH);
+        entry_id[STORE_ID_LENGTH] = 0;
+        if (strnlen(entry_project, sizeof(entry_project)) == sizeof(entry_project) ||
+            strnlen(entry_topic, sizeof(entry_topic)) == sizeof(entry_topic) ||
+            strnlen(entry_date, sizeof(entry_date)) == sizeof(entry_date) ||
+            !store_valid_id(entry_id)) {
+            error = EILSEQ;
+            break;
+        }
+        if (strcmp(entry_project, project) != 0 || (topic && strcmp(entry_topic, topic) != 0)) {
+            continue;
+        }
+        if ((from_date && (!entry_date[0] || strcmp(entry_date, from_date) < 0)) ||
+            (to_date && (!entry_date[0] || strcmp(entry_date, to_date) > 0))) {
+            continue;
+        }
+        ++stats->scope_matches;
+        unsigned lexical = 0;
+        unsigned saved = entry[205];
+        if (saved > SEARCH_INDEX_TOKEN_LIMIT) {
+            error = EILSEQ;
+            break;
+        }
+        for (unsigned q = 0; q < term_count; ++q) {
+            for (unsigned i = 0; i < saved; ++i) {
+                if (term_hashes[q] == search_get32(entry + 207 + i * 4)) {
+                    ++lexical;
+                    break;
+                }
+            }
+        }
+        unsigned overlap = 0, union_count = 0;
+        for (unsigned i = 0; i < 128; ++i) {
+            unsigned a = query_features[i], b = search_nibble(entry + 141, i);
+            overlap += a < b ? a : b;
+            union_count += a > b ? a : b;
+        }
+        unsigned similarity = union_count ? overlap * 256 / union_count : 0;
+        unsigned score = lexical * 512 + similarity;
+        if (!score || (!lexical && similarity < 24)) {
+            continue;
+        }
+        store_search_hit_t candidate = {0};
+        strcpy(candidate.id, entry_id);
+        candidate.score = score;
+        memcpy(candidate.evidence_date, entry_date, sizeof(candidate.evidence_date));
+        unsigned position = 0;
+        while (position < *count && strcmp(hits[position].id, candidate.id) != 0) {
+            ++position;
+        }
+        if (position < *count) {
+            if (!search_hit_before(&candidate, &hits[position])) {
+                continue;
+            }
+            memmove(&hits[position], &hits[position + 1],
+                    (*count - position - 1) * sizeof(hits[0]));
+            --*count;
+        }
+        position = 0;
+        while (position < *count && !search_hit_before(&candidate, &hits[position])) {
+            ++position;
+        }
+        if (position < STORE_SEARCH_INDEX_HITS) {
+            if (*count == STORE_SEARCH_INDEX_HITS) {
+                --*count;
+            }
+            memmove(&hits[position + 1], &hits[position], (*count - position) * sizeof(hits[0]));
+            hits[position] = candidate;
+            ++*count;
+        }
+    }
+    if (fclose(file) != 0 && !error) {
+        error = errno;
+    }
+    if (error == EILSEQ || stats->partial) {
+        store->search_needs_rebuild = 1;
+    }
+    stats->hits = *count;
+    return error;
+}
 
 int store_valid_id(const char *id)
 {
@@ -68,7 +546,9 @@ static int open_collection(record_store_t *store, const char *trusted_mount,
                            const char *collection, int has_provenance)
 {
     store->has_provenance = has_provenance;
+    store->search_needs_rebuild = 0;
 #ifdef ESP_PLATFORM
+    store->rename_noreplace = 0;
     store->collection = collection;
     store->vault_key = NULL;
 #endif
@@ -124,11 +604,15 @@ int store_open_cache(record_store_t *store, const char *trusted_mount)
 
 static int read_file(const char *path, void *data, size_t capacity, size_t *size)
 {
+    uint64_t started = io_now();
     FILE *file = fopen(path, "rb");
     if (!file) {
+        record_io_stats.read_us += io_now() - started;
         return errno;
     }
+    ++record_io_stats.file_opens;
     *size = fread(data, 1, capacity, file);
+    record_io_stats.bytes_read += *size;
     int error = ferror(file) ? EIO : 0;
     if (!error && *size == capacity && fgetc(file) != EOF) {
         error = EFBIG;
@@ -139,25 +623,29 @@ static int read_file(const char *path, void *data, size_t capacity, size_t *size
     if (fclose(file) != 0 && !error) {
         error = errno;
     }
+    record_io_stats.read_us += io_now() - started;
     return error;
 }
 
 static int write_file(const char *path, const void *data, size_t size)
 {
+    uint64_t started = io_now();
     FILE *file = fopen(path, "wb");
     if (!file) {
         return errno;
     }
+    ++record_io_stats.write_opens;
     int error = 0;
     errno = 0;
     if (fwrite(data, 1, size, file) != size || fflush(file) != 0) {
         error = errno ? errno : EIO;
-    } else if (fsync(fileno(file)) != 0) {
+    } else if (sync_file(file, 0) != 0) {
         error = errno;
     }
     if (fclose(file) != 0 && !error) {
         error = errno;
     }
+    record_io_stats.write_us += io_now() - started;
     return error;
 }
 
@@ -178,7 +666,9 @@ static int record_file(record_store_t *store, const char *path, const char *id, 
         }
         int result;
         if (write) {
+            uint64_t crypto = io_now();
             result = vault_encrypt(store->vault_key, label, data, capacity, sealed);
+            record_io_stats.crypto_us += io_now() - crypto;
             if (!result) {
                 result = write_file(path, sealed, sealed_capacity);
             }
@@ -186,7 +676,9 @@ static int record_file(record_store_t *store, const char *path, const char *id, 
             size_t sealed_size;
             result = read_file(path, sealed, sealed_capacity, &sealed_size);
             if (!result) {
+                uint64_t crypto = io_now();
                 result = vault_decrypt(store->vault_key, label, sealed, sealed_size, data);
+                record_io_stats.crypto_us += io_now() - crypto;
                 if (!result) {
                     *size = sealed_size - VAULT_FILE_OVERHEAD;
                 }
@@ -276,6 +768,7 @@ static int verify_header(record_store_t *store, const char *id, int pending, sto
     record->provenance_size = 0;
     record->provenance_sha256[0] = 0;
     if (store->has_provenance) {
+        uint64_t provenance_started = io_now();
         snprintf(path, sizeof(path), "%s/provenance.json", directory);
         error = record_file(store, path, id, "provenance.json", store->provenance,
                             sizeof(store->provenance), &record->provenance_size, 0);
@@ -289,6 +782,7 @@ static int verify_header(record_store_t *store, const char *id, int pending, sto
         if (error) {
             return error;
         }
+        record_io_stats.provenance_us += io_now() - provenance_started;
     }
     char expected[MANIFEST_LIMIT];
     size_t expected_size = render_manifest(record, expected);
@@ -316,8 +810,13 @@ static int verify_body(record_store_t *store, int pending, const store_record_t 
 
 static int verify(record_store_t *store, const char *id, int pending, store_record_t *record)
 {
+    uint64_t started = io_now();
     int error = verify_header(store, id, pending, record);
-    return error ? error : verify_body(store, pending, record);
+    if (!error) {
+        error = verify_body(store, pending, record);
+    }
+    record_io_stats.verify_us += io_now() - started;
+    return error;
 }
 
 static int promote(record_store_t *store, const char *id)
@@ -325,6 +824,11 @@ static int promote(record_store_t *store, const char *id)
     char pending[PATH_LIMIT], committed[PATH_LIMIT];
     record_path(store, id, 1, pending);
     record_path(store, id, 0, committed);
+#ifdef ESP_PLATFORM
+    if (store->rename_noreplace) {
+        return rename(pending, committed) == 0 ? 0 : errno;
+    }
+#endif
     struct stat entry;
     if (stat(committed, &entry) == 0) {
         return EEXIST;
@@ -345,7 +849,9 @@ static int finish_pending(record_store_t *store, const char *id, store_guard_t g
 {
     int error = check_guard(guard, context);
     if (!error) {
+        uint64_t started = io_now();
         error = promote(store, id);
+        record_io_stats.promote_us += io_now() - started;
     }
     if (!error) {
         error = check_guard(guard, context);
@@ -373,6 +879,7 @@ int store_save_bundle(record_store_t *store, const char *id, const store_payload
         (!store->has_provenance && payload->provenance_size)) {
         return EINVAL;
     }
+    uint64_t started = io_now();
     store_record_t expected = {.size = payload->size, .provenance_size = payload->provenance_size};
     strcpy(expected.id, id);
     int error = check_guard(guard, context);
@@ -385,8 +892,11 @@ int store_save_bundle(record_store_t *store, const char *id, const store_payload
     if (error) {
         return error;
     }
+    record_io_stats.validation_us += io_now() - started;
+    started = io_now();
     *replayed = 1;
     error = verify(store, id, 0, record);
+    record_io_stats.lookup_us += io_now() - started;
     if (error == 0) {
         error = check_guard(guard, context);
         if (error) {
@@ -402,17 +912,22 @@ int store_save_bundle(record_store_t *store, const char *id, const store_payload
     if (error) {
         return error;
     }
+    started = io_now();
     error = verify(store, id, 1, record);
+    record_io_stats.lookup_us += io_now() - started;
     if (error == 0) {
         if (!matches(&expected, record)) {
             return EEXIST;
         }
     } else if (error == ENOENT) {
         uint64_t available;
+        started = io_now();
         error = space(&available, context);
+        record_io_stats.space_us += io_now() - started;
         if (error) {
             return error;
         }
+        record_io_stats.available_bytes = available;
         unsigned allocations = store->has_provenance ? 4 : 3;
         if (available < STORE_HEADROOM + allocations * 65536 + payload->size +
                         payload->provenance_size) {
@@ -424,7 +939,10 @@ int store_save_bundle(record_store_t *store, const char *id, const store_payload
         }
         char directory[PATH_LIMIT], path[PATH_LIMIT + 20], manifest[MANIFEST_LIMIT];
         record_path(store, id, 1, directory);
-        if (mkdir(directory, 0700) != 0) {
+        started = io_now();
+        int created = mkdir(directory, 0700);
+        record_io_stats.create_us += io_now() - started;
+        if (created != 0) {
             return errno;
         }
         snprintf(path, sizeof(path), "%s/manifest.json", directory);
@@ -493,7 +1011,7 @@ int store_list_ids(record_store_t *store, unsigned offset, unsigned limit,
                    store_match_t match, store_guard_t guard, void *context,
                    unsigned *next, int *more)
 {
-    if (!limit || limit > STORE_SEARCH_SCAN || offset > UINT_MAX - limit || !match) {
+    if (!limit || limit > STORE_ID_SCAN_LIMIT || offset > UINT_MAX - limit || !match) {
         return EINVAL;
     }
     DIR *directory = opendir(store->records);
@@ -593,6 +1111,11 @@ int store_recover(record_store_t *store, store_guard_t guard, void *context,
 int store_inspect_header(record_store_t *store, const char *id, store_record_t *record)
 {
     return store_valid_id(id) ? verify_header(store, id, 0, record) : EINVAL;
+}
+
+int store_verify_inspected_body(record_store_t *store, const store_record_t *record)
+{
+    return store_valid_id(record->id) ? verify_body(store, 0, record) : EINVAL;
 }
 
 int store_inspect(record_store_t *store, const char *id, store_record_t *record)
@@ -841,4 +1364,234 @@ int store_find_keyword(record_store_t *store, const char *keyword, unsigned offs
         return EINVAL;
     }
     return store_find_filtered(store, keyword, offset, NULL, match, guard, context, next, more);
+}
+
+#define REBUILD_BATCH 4
+#define REBUILD_RESUME_BATCH 128
+
+static int rebuild_path(const record_store_t *store, const char *suffix, char path[PATH_LIMIT])
+{
+    // Keep temporary files outside the directory being enumerated.
+    int length = snprintf(path, PATH_LIMIT, "%s.search-v1.%s", store->records, suffix);
+    return length < 0 || length >= PATH_LIMIT ? ENAMETOOLONG : 0;
+}
+
+void store_search_rebuild_close(store_search_rebuild_t *job)
+{
+    if (job->directory) {
+        closedir(job->directory);
+    }
+    memset(job, 0, sizeof(*job));
+}
+
+int store_search_rebuild_restart(record_store_t *store, store_search_rebuild_t *job)
+{
+    char path[PATH_LIMIT];
+    int error = rebuild_path(store, "cursor", path);
+    store_search_rebuild_close(job);
+    if (!error && unlink(path) && errno != ENOENT) {
+        error = errno;
+    }
+    return error;
+}
+
+static int rebuild_checkpoint(const char *path, const store_search_rebuild_t *job)
+{
+    unsigned char data[24] = {'E', 'B', 'R', 2};
+    search_put32(data + 4, job->offset);
+    search_put32(data + 8, job->indexed);
+    search_put32(data + 12, job->rejected);
+    search_put32(data + 16, job->prefix);
+    search_put32(data + 20, search_crc32(data, 20));
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        return errno;
+    }
+    int error = 0;
+    if (fwrite(data, 1, sizeof(data), file) != sizeof(data) || fflush(file) || fsync(fileno(file))) {
+        error = errno ? errno : EIO;
+    }
+    if (fclose(file) && !error) {
+        error = errno;
+    }
+    return error;
+}
+
+static int rebuild_open(record_store_t *store, store_search_rebuild_t *job,
+                        const char *staging, const char *cursor)
+{
+    unsigned char data[24];
+    FILE *file = fopen(cursor, "rb");
+    if (file) {
+        if (fread(data, 1, sizeof(data), file) == sizeof(data) &&
+            !memcmp(data, "EBR\2", 4) && search_get32(data + 20) == search_crc32(data, 20)) {
+            job->offset = search_get32(data + 4);
+            job->indexed = search_get32(data + 8);
+            job->rejected = search_get32(data + 12);
+            job->prefix = search_get32(data + 16);
+        }
+        fclose(file);
+    } else if (errno != ENOENT) {
+        return errno;
+    }
+
+    const uint64_t expected = STORE_SEARCH_INDEX_HEADER_SIZE +
+                              (uint64_t)job->indexed * STORE_SEARCH_INDEX_ENTRY_SIZE;
+    unsigned char header[STORE_SEARCH_INDEX_HEADER_SIZE];
+    file = fopen(staging, "r+b");
+    if (!file && errno != ENOENT) {
+        return errno;
+    }
+    int resume = file && job->offset && expected <= LONG_MAX &&
+                 job->indexed <= job->offset && job->rejected <= job->offset - job->indexed &&
+                 fread(header, 1, sizeof(header), file) == sizeof(header) &&
+                 !memcmp(header, search_index_header, sizeof(header)) &&
+                 !fseek(file, 0, SEEK_END) && ftell(file) >= (long)expected;
+    if (resume && ftell(file) != (long)expected && ftruncate(fileno(file), (long)expected)) {
+        int error = errno;
+        fclose(file);
+        return error;
+    }
+    if (file) {
+        fclose(file);
+    }
+    if (!resume) {
+        job->offset = job->indexed = job->rejected = job->prefix = 0;
+        file = fopen(staging, "wb");
+        if (!file) {
+            return errno;
+        }
+        int error = 0;
+        if (fwrite(search_index_header, 1, sizeof(search_index_header), file) !=
+            sizeof(search_index_header) || fflush(file) || fsync(fileno(file))) {
+            error = errno ? errno : EIO;
+        }
+        if (fclose(file) && !error) {
+            error = errno;
+        }
+        if (error || (error = rebuild_checkpoint(cursor, job))) {
+            return error;
+        }
+    }
+    job->directory = opendir(store->records);
+    return job->directory ? 0 : errno;
+}
+
+static int rebuild_publish(const char *active, const char *staging, const char *previous)
+{
+    // FAT rename cannot overwrite a destination. Preserve the old index until
+    // the rebuilt index has been moved into place.
+    struct stat info;
+    if (!stat(active, &info)) {
+        if (unlink(previous) && errno != ENOENT) {
+            return errno;
+        }
+        if (rename(active, previous)) {
+            return errno;
+        }
+    } else if (errno != ENOENT) {
+        return errno;
+    }
+    if (rename(staging, active)) {
+        int error = errno;
+        (void)rename(previous, active);
+        return error;
+    }
+    (void)unlink(previous);
+    return 0;
+}
+
+int store_search_rebuild_step(record_store_t *store, store_search_rebuild_t *job,
+                              store_guard_t guard, void *context)
+{
+#ifdef ESP_PLATFORM
+    if (store->vault_key) {
+        return ENOTSUP;
+    }
+#endif
+    if (job->complete) {
+        return 0;
+    }
+    char staging[PATH_LIMIT], cursor[PATH_LIMIT], active[PATH_LIMIT], previous[PATH_LIMIT];
+    int error = rebuild_path(store, "stage", staging);
+    if (error || (error = rebuild_path(store, "cursor", cursor)) ||
+        (error = rebuild_path(store, "previous", previous)) ||
+        (error = search_index_path(store, active)) || (error = check_guard(guard, context))) {
+        return error;
+    }
+    if (!job->directory && (error = rebuild_open(store, job, staging, cursor))) {
+        return error;
+    }
+
+    unsigned limit = job->walked < job->offset ? REBUILD_RESUME_BATCH : REBUILD_BATCH;
+    for (unsigned i = 0; i < limit; ++i) {
+        if ((error = check_guard(guard, context))) {
+            break;
+        }
+        errno = 0;
+        struct dirent *entry = readdir(job->directory);
+        if (!entry) {
+            error = errno;
+            if (!error && job->walked != job->offset) {
+                return store_search_rebuild_restart(store, job);
+            }
+            if (!error) {
+                closedir(job->directory);
+                job->directory = NULL;
+                error = rebuild_publish(active, staging, previous);
+                if (!error) {
+                    job->complete = 1;
+                    store->search_needs_rebuild = 0;
+                    (void)unlink(cursor);
+                    return 0;
+                }
+            }
+            break;
+        }
+        job->walked_prefix = (job->walked_prefix * UINT32_C(16777619)) ^
+                             search_hash((const unsigned char *)entry->d_name, strlen(entry->d_name));
+        if (job->walked < job->offset) {
+            ++job->walked;
+            if (job->walked == job->offset) {
+                return job->walked_prefix == job->prefix ? 0 :
+                       store_search_rebuild_restart(store, job);
+            }
+            continue;
+        }
+        char id[STORE_ID_LENGTH + 1];
+        if (entry_id(entry->d_name, "", id)) {
+            store_record_t record;
+            char project[49], topic[49], date[11];
+            error = store_inspect(store, id, &record);
+            if (!error) {
+                error = vault_record_scope(store->provenance, record.provenance_size, project, topic);
+            }
+            if (error == ENOENT || error == EILSEQ || error == EINVAL) {
+                ++job->rejected;
+                error = 0;
+            } else if (!error) {
+                contribution_evidence_date(store->provenance, record.provenance_size, date);
+                if (!(error = check_guard(guard, context))) {
+                    error = search_index_add_at(staging, id, project, topic, date[0] ? date : NULL,
+                                                store->scratch, record.size, 0);
+                }
+                if (!error) {
+                    ++job->indexed;
+                }
+            }
+            if (error) {
+                break;
+            }
+        }
+        ++job->walked;
+        ++job->offset;
+        job->prefix = job->walked_prefix;
+    }
+    if (!error && job->walked == job->offset) {
+        error = rebuild_checkpoint(cursor, job);
+    }
+    if (error) {
+        store_search_rebuild_close(job);
+    }
+    return error;
 }

@@ -14,9 +14,15 @@ DIGEST = hashlib.sha256(NOTE).hexdigest()
 
 def reset(port):
     port.reset_input_buffer()
-    port.rts = True
-    time.sleep(0.15)
-    port.rts = False
+    port.reset_output_buffer()
+    # Do NOT toggle RTS - it causes hardware reset on ESP32-S3 (connected to EN pin)
+    # port.rts = True
+    # time.sleep(0.15)
+    # port.rts = False
+    # Send a newline to get a fresh prompt
+    port.write(b"\n")
+    time.sleep(0.1)
+    port.reset_input_buffer()
 
 
 def send(port, command):

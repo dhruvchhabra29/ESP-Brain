@@ -172,7 +172,17 @@ int contribution_save(record_store_t *inbox, const contribution_t *report,
         .note = report->source, .size = report->source_size,
         .provenance = provenance, .provenance_size = (size_t)length,
     };
-    return store_save_bundle(inbox, hash, &payload, space, guard, context, record, replayed);
+    error = store_save_bundle(inbox, hash, &payload, space, guard, context, record, replayed);
+    if (error) {
+        return error;
+    }
+    // The canonical contribution is committed before its disposable search entry.
+    // A retry can safely append the index entry again after an interrupted update.
+    int index_error = store_search_index_add(inbox, record->id, report->project_id,
+                                             report->topic ? report->topic : "",
+                                             report->evidence_date, report->source,
+                                             report->source_size, *replayed);
+    return index_error == ENOTSUP ? 0 : index_error;
 }
 
 
