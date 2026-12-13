@@ -1,0 +1,83 @@
+{
+  "description": "ESP Brain V1.1 automatic context management for Claude Code",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/.claude/hooks/esp_brain/session_start.py\"",
+            "timeout": 10,
+            "statusMessage": "Restoring ESP Brain context"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "^$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/.claude/hooks/esp_brain/session_end.py\"",
+            "timeout": 10,
+            "statusMessage": "Saving ESP Brain checkpoint"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/.claude/hooks/esp_brain/post_tool_use.py\"",
+            "timeout": 10,
+            "statusMessage": "Checkpointing after edit"
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": "^$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/.claude/hooks/esp_brain/pre_compact.py\"",
+            "timeout": 10,
+            "statusMessage": "Saving before context compaction"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "^$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/.claude/hooks/esp_brain/subagent_stop.py\"",
+            "timeout": 10,
+            "statusMessage": "Checkpointing subagent work"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "^$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/.claude/hooks/esp_brain/user_prompt_submit.py\"",
+            "timeout": 10,
+            "statusMessage": "Restoring context on new prompt"
+          }
+        ]
+      }
+    ]
+  }
+}

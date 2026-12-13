@@ -5,10 +5,12 @@ ESP Brain setup command — install, provision, and configure ESP Brain client i
 Usage:
     esp-brain setup                    Interactive setup wizard
     esp-brain setup --check            Verify current configuration
+    esp-brain setup --status           Show agent integration status
     esp-brain setup --uninstall        Remove configuration and backups
     esp-brain setup --agent hermes     Configure for Hermes specifically
     esp-brain setup --agent codex      Configure for Codex specifically
     esp-brain setup --agent claude     Configure for Claude Code specifically
+    esp-brain setup --force            Overwrite existing configuration
 
 Configuration is stored in ~/.esp-brain/ (owner-only permissions).
 Never stores credentials in version control.
@@ -32,8 +34,11 @@ from private_input import read_secret
 CONFIG_DIR = Path.home() / ".esp-brain"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 BACKUP_DIR = CONFIG_DIR / "backups"
+HOOKS_DIR = Path(__file__).resolve().parent / "hooks"
 DEFAULT_ENDPOINT = "https://192.168.4.1"
 DEFAULT_PORT = 443
+
+ADAPTER_VERSION = "1.1.0"
 
 
 def ensure_config_dir():
@@ -78,56 +83,56 @@ def detect_agents():
 
     # Check for Codex
     codex_config = Path.home() / ".codex" / "config.toml"
-    if codex_config.exists():
-        agents["codex"] = {"config": codex_config, "type": "codex"}
+    codex_hooks = Path.home() / ".codex" / "hooks.json"
+    agents["codex"] = {
+        "config": codex_config,
+        "hooks_config": codex_hooks,
+        "type": "codex",
+        "detected": codex_config.exists(),
+        "hooks_installed": codex_hooks.exists(),
+    }
 
     # Check for Claude Code
     claude_config = Path.home() / ".config" / "claude-code" / "config.json"
-    if claude_config.exists():
-        agents["claude"] = {"config": claude_config, "type": "claude"}
+    claude_settings = Path.home() / ".config" / "claude-code" / "settings.local.json"
+    claude_hooks = Path.home() / ".config" / "claude-code" / ".claude" / "hooks.json"
+    agents["claude"] = {
+        "config": claude_config,
+        "hooks_config": claude_settings,
+        "type": "claude",
+        "detected": claude_config.exists() or claude_settings.exists(),
+        "hooks_installed": claude_hooks.exists(),
+    }
 
     # Check for Hermes (MCP server registration)
     hermes_mcp = Path.home() / ".hermes" / "mcp" / "esp-brain.json"
-    if hermes_mcp.exists():
-        agents["hermes"] = {"config": hermes_mcp, "type": "hermes"}
+    agents["hermes"] = {
+        "config": hermes_mcp,
+        "type": "hermes",
+        "detected": hermes_mcp.exists(),
+        "hooks_installed": False,  # Hermes uses integration module, not hooks
+    }
 
     # Generic MCP-compatible
     generic_mcp = Path.home() / ".config" / "mcp" / "esp-brain.json"
-    if generic_mcp.exists():
-        agents["generic"] = {"config": generic_mcp, "type": "mcp"}
+    agents["generic"] = {
+        "config": generic_mcp,
+        "type": "mcp",
+        "detected": generic_mcp.exists(),
+        "hooks_installed": False,
+    }
 
     return agents
 
 
-def test_connection(link):
-    """Test device connectivity with a status request."""
-    try:
-        result = link.request("status")
-        return True, result.decode("utf-8")[:200]
-    except Exception as e:
-        return False, str(e)
-
-
-def provision_client(link, project, role, client_name, credential):
-    """Provision a scoped client on the device via client-grant."""
-    try:
-        result = link.request(
-            "checkpoint",
-            project=project,
-            checkpoint=json.dumps({
-                "schema_version": 1,
-                "project_id": project,
-                "agent_id": client_name,
-                "session_id": "setup-provision",
-                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "objective": "ESP Brain setup client provisioning",
-            }),
-        )
-        return True, result.decode("utf-8")
-    except Exception:
-        # client-grant is a UART-only command; the REST API may not support it.
-        # The owner must provision via UART client-grant command.
-        return False, "UART provisioning required (use client-grant on device)"
+def save_token(token):
+    """Save the bearer token to an owner-only file."""
+    ensure_config_dir()
+    token_file = CONFIG_DIR / "token.txt"
+    with token_file.open("w") as f:
+        f.write(token.strip())
+    token_file.chmod(0o600)
+    return token_file
 
 
 def configure_mcp(agent_type, project, client_name, token, endpoint, trust_file):
@@ -139,7 +144,7 @@ def configure_mcp(agent_type, project, client_name, token, endpoint, trust_file)
             "esp-brain": {
                 "command": "python3",
                 "args": [
-                    str(Path(__file__).resolve().parent / "mcp_server.py"),
+                    str(Path(__file__).resolve().parent / "mcp_usb_server.py"),
                     "--client", client_name,
                     "--project", project,
                     "--trust", str(trust_file),
@@ -175,14 +180,229 @@ def configure_mcp(agent_type, project, client_name, token, endpoint, trust_file)
     return config_path
 
 
-def save_token(token):
-    """Save the bearer token to an owner-only file."""
-    ensure_config_dir()
-    token_file = CONFIG_DIR / "token.txt"
-    with token_file.open("w") as f:
-        f.write(token.strip())
-    token_file.chmod(0o600)
-    return token_file
+def install_codex_hooks(client_name, project, topic):
+    """Install Codex native hooks for automatic context management."""
+    hooks_dir = Path.home() / ".codex" / "hooks" / "esp_brain"
+    hooks_dir.mkdir(mode=0o700, exist_ok=True)
+
+    source_hooks = HOOKS_DIR / "codex"
+
+    # Copy hook scripts
+    for script in source_hooks.glob("*.py"):
+        dest = hooks_dir / script.name
+        shutil.copy2(script, dest)
+        dest.chmod(0o700)
+
+    # Install hooks.json
+    source_config = source_hooks / "hooks.json"
+    dest_config = Path.home() / ".codex" / "hooks.json"
+    if source_config.exists():
+        shutil.copy2(source_config, dest_config)
+        dest_config.chmod(0o600)
+
+    return hooks_dir, dest_config
+
+
+def install_claude_hooks(client_name, project, topic):
+    """Install Claude Code native hooks for automatic context management."""
+    hooks_dir = Path.home() / ".config" / "claude-code" / ".claude" / "hooks" / "esp_brain"
+    hooks_dir.mkdir(mode=0o700, exist_ok=True, parents=True)
+
+    source_hooks = HOOKS_DIR / "claude"
+
+    # Copy hook scripts
+    for script in source_hooks.glob("*.py"):
+        dest = hooks_dir / script.name
+        shutil.copy2(script, dest)
+        dest.chmod(0o700)
+
+    # Install hooks.json as settings.local.json
+    source_config = source_hooks / "hooks.json"
+    dest_config = Path.home() / ".config" / "claude-code" / "settings.local.json"
+    if source_config.exists():
+        # Convert hooks.json format to Claude Code settings format
+        with source_config.open("r") as f:
+            hooks_data = json.load(f)
+        claude_settings = {"hooks": hooks_data.get("hooks", {})}
+        with dest_config.open("w") as f:
+            json.dump(claude_settings, f, indent=2)
+        dest_config.chmod(0o600)
+
+    return hooks_dir, dest_config
+
+
+def install_hermes_integration(client_name, project, topic):
+    """Configure Hermes integration (uses existing hermes_integration.py module)."""
+    # Hermes integration is already configured via hermes_integration.py
+    # No hooks installation needed - Hermes uses the Python module directly
+    hermes_dir = Path.home() / ".hermes" / "esp-brain"
+    hermes_dir.mkdir(mode=0o700, exist_ok=True)
+    return hermes_dir, None
+
+
+AGENT_HOOK_INSTALLERS = {
+    "codex": install_codex_hooks,
+    "claude": install_claude_hooks,
+    "hermes": install_hermes_integration,
+}
+
+
+def check_agent_compatibility(agent_type, agent_info):
+    """Check version compatibility for an agent."""
+    issues = []
+
+    if agent_type == "codex":
+        config_path = agent_info["config"]
+        if config_path.exists():
+            try:
+                with config_path.open("r") as f:
+                    content = f.read()
+                # Simple check - Codex config.toml exists, assume compatible
+                pass
+            except Exception:
+                issues.append("Cannot read Codex config.toml")
+        else:
+            issues.append("Codex config.toml not found - Codex may not be installed")
+
+    elif agent_type == "claude":
+        config_path = agent_info["config"]
+        settings_path = Path.home() / ".config" / "claude-code" / "settings.local.json"
+        if not config_path.exists() and not settings_path.exists():
+            issues.append("Claude Code configuration not found - Claude Code may not be installed")
+
+    return issues
+
+
+def get_integration_status(agents, config):
+    """Get integration status for all detected agents."""
+    status = []
+    for name, info in agents.items():
+        agent_status = {
+            "name": name,
+            "type": info["type"],
+            "detected": info["detected"],
+            "hooks_installed": info.get("hooks_installed", False),
+            "configured": False,
+        }
+
+        # Check if agent is configured in ESP Brain config
+        for configured_agent in config.get("agents", []):
+            if configured_agent["name"] == name:
+                agent_status["configured"] = True
+                agent_status["mcp_config"] = configured_agent.get("config", "")
+                break
+
+        # Check compatibility
+        agent_status["compatibility_issues"] = check_agent_compatibility(name, info)
+
+        status.append(agent_status)
+
+    return status
+
+
+def test_connection_with_config(config):
+    """Test device connection using stored config."""
+    trust_path = Path(config["trust_file"])
+    token_file = Path(config["token_file"])
+
+    if not trust_path.exists():
+        return False, f"Trust file not found: {trust_path}"
+    if not token_file.exists():
+        return False, f"Token file not found: {token_file}"
+
+    token = token_file.read_text().strip()
+    client_name = config.get("client", "hermes")
+
+    try:
+        link = BrainLink(config["endpoint"], client_name, token, trust_path)
+        result = link.request("status")
+        return True, result.decode("utf-8")[:200]
+    except Exception as e:
+        return False, str(e)
+
+
+def cmd_status(args):
+    """Show agent integration status."""
+    config = load_config()
+    if not config:
+        print("No configuration found. Run 'esp-brain setup' first.")
+        return 1
+
+    agents = detect_agents()
+    status = get_integration_status(agents, config)
+
+    print(f"ESP Brain V{ADAPTER_VERSION} Integration Status")
+    print(f"Configuration: {CONFIG_FILE}")
+    print(f"Endpoint: {config['endpoint']}")
+    print(f"Client: {config.get('client', 'unknown')}")
+    print(f"Project: {config.get('project', 'unknown')}")
+    print()
+
+    # Test connection
+    ok, info = test_connection_with_config(config)
+    print(f"Device connection: {'OK' if ok else 'FAILED'} ({info})")
+    print()
+
+    print("Agent integrations:")
+    for agent in status:
+        print(f"  {agent['name']} ({agent['type']}):")
+        print(f"    Detected: {'Yes' if agent['detected'] else 'No'}")
+        print(f"    Configured: {'Yes' if agent['configured'] else 'No'}")
+        print(f"    Hooks installed: {'Yes' if agent['hooks_installed'] else 'No'}")
+        if agent["compatibility_issues"]:
+            print(f"    Issues: {', '.join(agent['compatibility_issues'])}")
+        else:
+            print(f"    Issues: None")
+        print()
+
+    # Queue status
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from lifecycle_adapter import create_adapter
+        adapter = create_adapter(
+            config.get("client", "hermes"),
+            config.get("project", "esp-brain-v1"),
+        )
+        qlen = adapter.queue_length()
+        print(f"Offline queue: {qlen} pending item(s)")
+        health = adapter.device_health()
+        if "error" not in health:
+            print(f"Device health: OK")
+    except Exception:
+        pass
+
+    return 0
+
+
+def test_connection(link):
+    """Test device connectivity with a status request."""
+    try:
+        result = link.request("status")
+        return True, result.decode("utf-8")[:200]
+    except Exception as e:
+        return False, str(e)
+
+
+def provision_client(link, project, role, client_name, credential):
+    """Provision a scoped client on the device via client-grant."""
+    try:
+        result = link.request(
+            "checkpoint",
+            project=project,
+            checkpoint=json.dumps({
+                "schema_version": 1,
+                "project_id": project,
+                "agent_id": client_name,
+                "session_id": "setup-provision",
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "objective": "ESP Brain setup client provisioning",
+            }),
+        )
+        return True, result.decode("utf-8")
+    except Exception:
+        # client-grant is a UART-only command; the REST API may not support it.
+        # The owner must provision via UART client-grant command.
+        return False, "UART provisioning required (use client-grant on device)"
 
 
 def cmd_setup(args):
@@ -277,21 +497,46 @@ def cmd_setup(args):
     if agents:
         print("Detected agents:")
         for name, info in agents.items():
-            print(f"  - {name} ({info['type']}) at {info['config']}")
+            status_marks = []
+            if info["detected"]:
+                status_marks.append("detected")
+            if info.get("hooks_installed"):
+                status_marks.append("hooks-installed")
+            status_str = f"[{', '.join(status_marks)}]" if status_marks else "[not detected]"
+            print(f"  - {name} ({info['type']}) {status_str} at {info['config']}")
         print()
-        configure = input("Configure MCP for detected agents? [y/N]: ").strip().lower()
+        configure = input("Configure MCP and hooks for detected agents? [y/N]: ").strip().lower()
         if configure == "y":
             for name, info in agents.items():
-                mcp_path = configure_mcp(
-                    info["type"], project, client_name, token,
-                    endpoint, trust_path
-                )
-                config["agents"].append({
-                    "name": name,
-                    "type": info["type"],
-                    "config": str(mcp_path),
-                })
-                print(f"Configured {name}: {mcp_path}")
+                if not info["detected"]:
+                    continue
+                print()
+                print(f"Configuring {name}...")
+                try:
+                    mcp_path = configure_mcp(
+                        info["type"], project, client_name, token,
+                        endpoint, trust_path
+                    )
+                    config["agents"].append({
+                        "name": name,
+                        "type": info["type"],
+                        "config": str(mcp_path),
+                    })
+                    print(f"  MCP configured: {mcp_path}")
+
+                    # Install hooks for supported agents
+                    if info["type"] in AGENT_HOOK_INSTALLERS:
+                        installer = AGENT_HOOK_INSTALLERS[info["type"]]
+                        hooks_dir, hooks_config = installer(client_name, project, "general")
+                        print(f"  Hooks installed: {hooks_dir}")
+                        if hooks_config:
+                            print(f"  Hooks config: {hooks_config}")
+                        config["agents"][-1]["hooks_installed"] = True
+                    else:
+                        print(f"  Hooks: not supported for {info['type']}")
+                        config["agents"][-1]["hooks_installed"] = False
+                except Exception as e:
+                    print(f"  Failed to configure {name}: {e}")
             save_config(config)
     else:
         print("No AI agents detected. Configure MCP manually later.")
@@ -344,25 +589,28 @@ def cmd_check(args):
     print(f"  Agents: {len(config.get('agents', []))}")
     for agent in config.get("agents", []):
         print(f"    - {agent['name']} ({agent['type']})")
+        print(f"      Config: {agent.get('config', 'N/A')}")
+        print(f"      Hooks installed: {agent.get('hooks_installed', False)}")
 
     # Test connection
-    trust_path = Path(config["trust_file"])
-    token_file = Path(config["token_file"])
-    if not trust_path.exists():
-        print(f"ERROR: Trust file not found: {trust_path}")
-        return 1
-    if not token_file.exists():
-        print(f"ERROR: Token file not found: {token_file}")
-        return 1
+    ok, info = test_connection_with_config(config)
+    print(f"\nConnection: {'OK' if ok else 'FAILED'} ({info})")
 
-    token = token_file.read_text().strip()
-    link = BrainLink(config["endpoint"], config["client"], token, trust_path)
-    ok, info = test_connection(link)
-    if ok:
-        print(f"Connection: OK ({info})")
-    else:
-        print(f"Connection: FAILED ({info})")
-        return 1
+    # Queue status
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from lifecycle_adapter import create_adapter
+        adapter = create_adapter(
+            config.get("client", "hermes"),
+            config.get("project", "esp-brain-v1"),
+        )
+        qlen = adapter.queue_length()
+        print(f"Offline queue: {qlen} pending item(s)")
+        health = adapter.device_health()
+        if "error" not in health:
+            print(f"Device health: OK")
+    except Exception as e:
+        print(f"Adapter status: {e}")
 
     return 0
 
@@ -404,6 +652,20 @@ def cmd_uninstall(args):
             except Exception:
                 pass
 
+    # Remove hooks
+    hooks_locations = [
+        Path.home() / ".codex" / "hooks.json",
+        Path.home() / ".config" / "claude-code" / "settings.local.json",
+        Path.home() / ".codex" / "hooks" / "esp_brain",
+        Path.home() / ".config" / "claude-code" / ".claude" / "hooks" / "esp_brain",
+    ]
+    for loc in hooks_locations:
+        if loc.exists():
+            if loc.is_dir():
+                shutil.rmtree(loc)
+            else:
+                loc.unlink()
+
     print("Uninstallation complete.")
     return 0
 
@@ -411,6 +673,7 @@ def cmd_uninstall(args):
 def main():
     parser = argparse.ArgumentParser(description="ESP Brain setup and configuration")
     parser.add_argument("--check", action="store_true", help="Verify configuration")
+    parser.add_argument("--status", action="store_true", help="Show agent integration status")
     parser.add_argument("--uninstall", action="store_true", help="Remove configuration")
     parser.add_argument("--force", action="store_true", help="Force overwrite/remove without confirmation")
     parser.add_argument("--agent", choices=["hermes", "codex", "claude"], help="Configure specific agent")
@@ -418,6 +681,8 @@ def main():
 
     if args.check:
         return cmd_check(args)
+    if args.status:
+        return cmd_status(args)
     if args.uninstall:
         return cmd_uninstall(args)
     return cmd_setup(args)

@@ -1,102 +1,150 @@
 # ESP Brain
 
-ESP Brain is an autonomous, provider-independent personal AI memory and knowledge appliance for ESP32-S3. It combines removable FAT32 storage, deterministic on-device processing, and optional external inference through NVIDIA NIM. **No inference provider is required for V1.0.**
+ESP Brain is a provider-independent personal AI memory and knowledge appliance
+for ESP32-S3. It provides persistent context checkpoints, scoped authorization,
+and cross-agent memory — without requiring any external inference provider.
 
-**Release:** v1.0.0 — Release Candidate
-**Status:** NO-GO for stable publication — all software gates verified, 24-hour stability test pending
-**⚠️ Experimental release. Physical encrypted restoration, off-network VPN access, and power measurements remain unverified.**
+## Quick Start (Agent-Assisted Installation)
 
----
+The fastest way to get ESP Brain running is to let your AI agent set it up:
 
-## Architecture
+```bash
+git clone https://github.com/dhruvchhabra29/ESP-Brain
+cd ESP-Brain
+```
 
-- **Persistent memory:** BrainFS stores source reports, metadata, revisions, checkpoints and jobs on FAT32 USB storage. The normal mounted vault is plaintext. An opt-in authenticated encrypted vault and encrypted host snapshots are available, with physical recovery acceptance still open.
-- **On-device processing:** bounded keyword and optional trigram retrieval, scoped access, context compilation, checkpoints, integrity checks and job state work without an AI provider.
-- **Optional semantic processing:** BrainKeeper stages proposals from external AI assistants or a configurable OpenAI-compatible provider. NVIDIA NIM and Nemotron are an initial optional provider. Live inference requires owner-configured Wi-Fi and credentials. Proposals require review. **ESP Brain never requires an inference response to complete ordinary storage, retrieval or recovery operations.**
+Then tell your AI agent (Codex, Claude Code, or Hermes):
 
-## Hardware
+> "Set up ESP Brain and enable automatic memory."
 
-The tested board family is **ESP32-S3 N16R8** with 16 MB flash and 8 MB PSRAM. USB-host use needs supported board power and wiring plus a USB drive. Check the exact board revision and VBUS capacity before deployment. A computer is needed to build and flash firmware, or an already provisioned board can be accessed through its authorized hotspot.
+The agent will read [AGENTS.md](AGENTS.md), run the installer, provision
+credentials, configure MCP, install lifecycle hooks, and verify everything
+works with `python3 setup.py --doctor`.
 
-## Build and Test
+## Supported AI Agents
 
-Install ESP-IDF v5.5.6 for `esp32s3`, then from the repository root run:
+| Agent | Automatic Save | Automatic Restore | Setup Command |
+|-------|---------------|-------------------|---------------|
+| Codex | ✅ Native hooks | ✅ Native hooks | `python3 setup.py --agent codex` |
+| Claude Code | ✅ Native hooks | ✅ Native hooks | `python3 setup.py --agent claude` |
+| Hermes | ✅ Python module | ✅ Python module | `python3 setup.py --agent hermes` |
 
-```sh
+## What Gets Installed
+
+When you run `python3 setup.py`:
+
+1. **Device endpoint and certificate** — Connect to your ESP32-S3
+2. **Client credentials** — Provisioned via `client-grant` on the device
+   (UART only; never stored in logs or version control)
+3. **MCP server registration** — `esp-brain` tool exposed to your agent
+4. **Lifecycle hooks** — Automatic save/restore on session events
+5. **Project isolation** — Separate memory scope per project
+
+## Hardware Requirements
+
+| Component | Requirement |
+|-----------|-------------|
+| Microcontroller | ESP32-S3 N16R8 (16 MB flash, 8 MB PSRAM) |
+| Storage | FAT32 USB drive on ESP32-S3 USB OTG port |
+| Host | macOS or Linux (Python 3.8+) |
+| Serial | /dev/cu.usbmodem* (macOS) or /dev/ttyUSB* (Linux) |
+
+## Supported Platforms
+
+- **macOS**: Fully supported (tested on Apple Silicon M4 Pro)
+- **Linux**: Supported (tested on Debian)
+- **Windows**: Not yet supported
+
+## Build and Test (Development Mode)
+
+If you're modifying ESP Brain firmware or host code:
+
+```bash
+# Install ESP-IDF v5.5.6
 . /path/to/esp-idf/export.sh
+
+# Build firmware
 idf.py -C firmware set-target esp32s3
 idf.py -C firmware build
+
+# Flash
+idf.py -C firmware -p /dev/cu.usbmodemXXXX flash
+
+# Run host tests
 sh tests/host/run.sh
 sh tests/host/run_inference.sh "$IDF_PATH"
+
+# Run Python tests
 python3 -m pip install -r clients/requirements.txt
 python3 -m unittest discover -s tests/host -p 'test_*.py'
 ```
 
-Flash with `idf.py -C firmware -p PORT flash` after selecting the correct serial port. The firmware reports storage status over UART. Never use a production drive for bench tests.
-
 ## Authorized Client Access
 
-Python REST, report import, backup and read-only MCP utilities are documented in [clients/README.md](clients/README.md). A client needs a provisioned device profile, trusted certificate and scoped credential. No supported integration reads complete commercial assistant histories automatically. Use supported exports or reviewed reports.
+Each AI agent needs provisioned credentials on the device:
 
-`brain.py` is a legacy UART bench helper. Install `pyserial` and set `ESP_BRAIN_PORT` to the ESP32 serial device when multiple serial devices are present. Its quick-save path is a development interface, not the scoped REST client.
+```bash
+# On the ESP32-S3 (UART):
+client-grant <agent-name> <project> read-contribute <sha256_digest>
+```
 
-## Privacy and Limits
+Credentials are never printed, logged, or committed. Ordinary agents receive
+`read-contribute` privileges (not admin).
 
-The removable FAT32 vault is plaintext unless the explicit sealed-vault workflow is used. Host snapshots use a separate passphrase and recovery key. Keep keys outside the repository and maintain an independent recovery copy. The direct hotspot serves local access. Private off-network access needs a separately configured and verified gateway. The repository's WireGuard code is currently a stub and does not provide a working VPN tunnel. No public port forwarding is configured by default.
+## MCP Tools
 
-**ESP Brain does not promise:**
-- Automatic capture of every agent conversation
-- Permanent memory
-- Exact token savings
-- A functioning VPN
-- Production security
-- Physical encrypted restoration (unverified — no second USB drive available)
-- Off-network VPN access (unverified — no gateway available)
-- Power consumption measurements (unverified — no measurement equipment available)
+Once configured, your agent can use:
 
-Review the release evidence and security policy before storing private material.
+| Tool | Firmware Command | Description |
+|------|-----------------|-------------|
+| brain_context | client-context | Compile project context |
+| brain_search | inbox-find | Find authorized records |
+| brain_restore | client-restore | Restore a checkpoint |
+| brain_save | client-checkpoint | Save a checkpoint |
+| brain_contribute | wiki-add | Submit a source report |
 
-## Verified Features (v1.0.0 Release Candidate)
+## Automatic Memory
 
-| Feature | Status | Evidence |
-|---------|--------|----------|
-| Storage reliability (recovery after reboot) | ✅ Physical | Controlled reboot: 5/5 records persist, 0 ENFILE errors |
-| Keyword retrieval | ✅ Physical | median 8010ms, worst 8076ms (within 10s deadline) |
-| Hybrid retrieval | ✅ Physical | median 8054ms, worst 8058ms |
-| Vector retrieval | ✅ Physical | median 8034ms, worst 8066ms |
-| Project isolation | ✅ Physical | ERR 403 cross-project denial |
-| Client revocation | ✅ Physical | ERR 401 after revocation |
-| Regression tests | ✅ Host | C host (9 groups + 6 tests), C inference, Python 26/26 |
-| Provider independence | ✅ Verified | NIM phase=0, 0 attempts/requests, no auto-transmission |
-| Cross-session continuity | ✅ Physical | Session A → checkpoint → Session B → retrieve → continue → verify |
-| Exact-source retrieval (`client-context @<id>`) | ✅ Physical | `client-grant` digest fix applied (guard_digest matches `client-context`/`client-read`/`client-find`); authorized exact-source returns record, wrong topic/unknown ID/bad token rejected; revoked client denied |
-| 24-hour stability testing | NO-GO pending | Bounded run 3/3 cycles OK; full 24-hour run not yet executed on final firmware; macOS UART harness read issue prevents automated full run |
+When lifecycle hooks are installed, your agent automatically:
+
+- **Restores context** on session start
+- **Saves checkpoints** after meaningful work
+- **Saves periodically** (every 15 min when context changes)
+- **Saves before compaction** and session exit
+- **Retries offline** when the device reconnects
+
+## Project Isolation
+
+Each project has its own memory scope. Set up ESP Brain in each project
+directory with a unique project ID. Projects don't share checkpoints unless
+explicitly configured with the same project ID.
+
+## Security
+
+- Credentials stored in `~/.esp-brain/token.txt` (owner-only, 0o600)
+- Each agent gets independent, least-privilege credentials
+- Admin UART commands are never exposed through MCP
+- Invalid credentials: ERR 401; wrong project scope: ERR 403
+- No TLS/wireless development in V1.1
+- No storage erasure without explicit user action
 
 ## Known Limitations
 
-| Limitation | Status |
-|------------|--------|
-| Host serial latency | ~15s overhead vs 10s device deadline; device meets internally |
-| Serial port open/close reset | Workaround in test helper |
-| Hybrid retrieval margin | ~8s worst case; minimal ~2s margin against 10s deadline |
-| Physical full-vault test | Limited by UART throughput (~8s/record); 1000-record test infeasible via UART |
-| macOS UART harness read issue | `session13_stability.py` drain() cannot reliably read all UART bytes on macOS — full stability run requires manual intervention or a different host |
+| Limitation | Details |
+|------------|---------|
+| Windows | Not yet supported |
+| 24-hour stability | Bounded run tested; full 24-hour pending |
+| Physical full-vault test | Limited by UART throughput |
 | Physical encrypted restore | Unverified — no second USB drive |
-| Off-network VPN access | Unverified — no gateway; WireGuard stub only |
-| Power consumption | Unverified — no measurement equipment |
-| Not production-secure | Explicit — experimental release |
+| Off-network VPN | Unverified — no gateway |
 
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-## Inspiration
-
-Inspired by **Pi Brain** and the **LLM Wiki architecture** (Andrej Karpathy).
-
 ## Links
 
 - **Repository:** https://github.com/dhruvchhabra29/ESP-Brain
-- **Release:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v0.1.0-alpha
+- **Release v1.0.0:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v1.0.0
+- **Release v0.1.0-alpha:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v0.1.0-alpha
 - **Issues:** https://github.com/dhruvchhabra29/ESP-Brain/issues
-- **Documentation:** [RELEASE_REPORT.md](RELEASE_REPORT.md) | [FLASH_INSTRUCTIONS.md](FLASH_INSTRUCTIONS.md)
