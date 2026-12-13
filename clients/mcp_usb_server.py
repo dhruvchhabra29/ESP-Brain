@@ -30,18 +30,18 @@ Supported UART commands (from firmware):
   cache-add ...        -> cache add
   vault-unlock ...     -> vault unlock
   vault-policy ...     -> vault policy
-  
+
 KEY FIXES:
 - Proper firmware UART command protocol (text-based, one command per line)
 - Response parsing that distinguishes command outputs from keeper logs
-- UART device auto-detection
+- Cross-platform serial device detection via serial.tools.list_ports
+- Cross-platform interprocess locking via portalocker
 - Token-based authentication via client-grant/revoke
 - Connection serialization to prevent concurrent access issues
 """
 
-
 import argparse
-import fcntl
+import hashlib
 import json
 import os
 import re
@@ -50,17 +50,21 @@ import sys
 import time
 from pathlib import Path
 
-import serial  # Use pySerial instead of termios for reliable UART access
+import serial
+import serial.tools.list_ports
+from portalocker import Lock
 
-# UART device auto-detection
-UART_CANDIDATES = [
-    "/dev/cu.usbmodem5AB90796581",
-    "/dev/cu.usbmodem14101",
-    "/dev/tty.usbmodem*",
-    "/dev/ttyUSB*",
-]
+from brainlink import BrainLink, BrainLinkError, IDENTIFIER, arguments
 
-# Lock file for cross-process serial synchronization
+# UART device auto-detection using serial.tools.list_ports (cross-platform)
+# Supports:
+#   - Windows: COM1-COM256 (including COM ports above COM9)
+#   - macOS: /dev/cu.usbmodem*
+#   - Linux: /dev/ttyUSB*, /dev/ttyACM*
+ESP32_VID = 0x303A  # Espressif USB VID
+ESP32_PID = 0x1001  # Common ESP32-S3 PID (may vary)
+
+# Lock file for cross-process serial serialization
 # Ensures only one MCP process accesses the UART device at a time
 UART_LOCK_PATH = os.path.expanduser("~/.esp-brain/uart.lock")
 
@@ -97,23 +101,47 @@ REQUEST_LIMIT = 18432
 
 
 def find_uart_device():
-    """Auto-detect the ESP32-S3 UART device."""
-    for pattern in UART_CANDIDATES:
-        import glob
-        matches = glob.glob(pattern.replace("*", ""))
-        for path in matches:
-            if os.path.exists(path):
-                return path
-    # Fallback: check /dev for usbmodem devices
+    """Auto-detect the ESP32-S3 UART device using serial.tools.list_ports.
+
+    Cross-platform: supports Windows COM ports (including >COM9),
+    macOS /dev/cu.usbmodem*, Linux /dev/ttyUSB* and /dev/ttyACM*.
+
+    Detection strategy:
+    1. Try VID/PID matching (most reliable)
+    2. Fall back to name matching (usbmodem, ttyUSB, ttyACM, COM*)
+    3. Return the first match found
+
+    Never returns an arbitrary serial device - only matches known
+    ESP32-S3 identifiers or explicit ESP32 naming patterns.
+    """
+    # Strategy 1: VID/PID matching (most reliable for ESP32-S3)
     try:
-        entries = os.listdir("/dev")
-        for entry in entries:
-            if "usbmodem" in entry:
-                path = f"/dev/{entry}"
-                if os.path.exists(path):
-                    return path
+        ports = serial.tools.list_ports.comports()
+        for port in ports:
+            if port.vid == ESP32_VID and port.pid == ESP32_PID:
+                return port.device
     except Exception:
         pass
+
+    # Strategy 2: Name-based matching
+    for port in serial.tools.list_ports.comports():
+        device = port.device
+        name_lower = (port.description or "").lower()
+        # macOS USB modems
+        if "usbmodem" in device.lower() or "usbmodem" in name_lower:
+            return device
+        # Linux USB serial
+        if "ttyusb" in device.lower() or "ttyacm" in device.lower():
+            return device
+        # Windows COM ports (including COM10-COM256)
+        if device.upper().startswith("COM"):
+            # Heuristic: ESP32-S3 USB devices usually show "Silicon Labs" or
+            # "CP210x" or "USB Serial" in description
+            desc = (port.description or "").lower()
+            if any(kw in desc for kw in ("silicon labs", "cp210", "usb serial",
+                                         "esp32", "usb uart", "usb-single",
+                                         "ft232", "ft231x")):
+                return device
     return None
 
 
@@ -128,7 +156,9 @@ def load_tokens():
         tokens = {}
         if isinstance(config, dict):
             for key, value in config.items():
-                if isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}\Z", key) and re.fullmatch(r"[0-9a-f]{64}\Z", value):
+                if isinstance(key, str) and isinstance(value, str) \
+                        and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}\Z", key) \
+                        and re.fullmatch(r"[0-9a-f]{64}\Z", value):
                     tokens[key] = value
         return tokens
     except (json.JSONDecodeError, OSError, ValueError):
@@ -142,11 +172,11 @@ def open_uart(device=None, baud=BAUD_115200):
     - baudrate=115200
     - 8N1 framing
     - dtr=False, rts=False (no RTS/DTR - avoids ESP32-S3 hardware reset)
-    - read_until_newline for response parsing
-    - Cross-process serial locking via file-based lock
+    - Cross-process serial locking via portalocker
 
     The lock file ensures only one MCP process accesses the UART device
     at a time, preventing response corruption from concurrent access.
+    Works on Windows, macOS and Linux.
     """
     device = device or find_uart_device()
     if not device:
@@ -154,20 +184,15 @@ def open_uart(device=None, baud=BAUD_115200):
 
     # Acquire cross-process lock before opening UART
     # This serializes access across independent MCP processes
+    # portalocker works on Windows, macOS and Linux
     lock_fd = None
     try:
-        import fcntl
-        lock_fd = os.open(UART_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o644)
-        # Try to acquire exclusive, non-blocking lock
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except (IOError, OSError):
+        lock_fd = Lock(UART_LOCK_PATH, mode="w", flags=os.O_CREAT | os.O_RDWR,
+                       timeout=0)  # Non-blocking
+    except (IOError, OSError, portalocker.LockException):
         # Could not acquire lock - another process is using the UART
-        if lock_fd:
-            try:
-                lock_fd.close()
-            except Exception:
-                pass
-        print("UART: Another process holds the UART lock. Request queued.", file=sys.stderr)
+        print("UART: Another process holds the UART lock. Request queued.",
+              file=sys.stderr)
         return None
 
     try:
@@ -184,13 +209,12 @@ def open_uart(device=None, baud=BAUD_115200):
         # (connected to EN pin). Keep them disabled for stable operation.
         fd.dtr = False
         fd.rts = False
-        # Store lock_fd on the Serial object for release in close_uart
-        fd._lock_fd = lock_fd
+        # Store lock on the Serial object for release in close_uart
+        fd._uart_lock = lock_fd
         return fd
     except (serial.SerialException, OSError) as e:
         # Release lock on failure
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
             lock_fd.close()
         except Exception:
             pass
@@ -201,12 +225,10 @@ def open_uart(device=None, baud=BAUD_115200):
 def close_uart(fd):
     """Close the UART device file descriptor and release the cross-process lock."""
     try:
-        # Release the fcntl lock first
-        lock_fd = getattr(fd, '_lock_fd', None)
+        # Release the portalocker lock first
+        lock_fd = getattr(fd, "_uart_lock", None)
         if lock_fd is not None:
             try:
-                import fcntl
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 lock_fd.close()
             except Exception:
                 pass
@@ -230,7 +252,8 @@ def uart_read_until_newline(fd, timeout=10.0):
     (e.g., "I (xxx) usb_storage: ..."). Skips ESP-IDF boot log lines
     and returns only the actual command response.
 
-    Uses in_waiting polling instead of select() for reliability.
+    Uses in_waiting polling instead of select() for reliability
+    across Windows, macOS and Linux.
     """
     import re
     data = b''
@@ -592,7 +615,9 @@ TOOLS = {
 
 
 def validate_checkpoint(checkpoint):
-    """Validate a context checkpoint against CHECKPOINT_PROTOCOL.md schema."""
+    """Validate a context checkpoint against CHECKPOINT_PROTOCOL.md schema.
+    Returns (ok, error_message). Never includes credentials in the checkpoint.
+    """
     if not isinstance(checkpoint, str):
         return False, "checkpoint must be a JSON string"
     try:
@@ -700,7 +725,7 @@ class Server:
                         "type": "object",
                         "properties": fields,
                         "additionalProperties": False,
-                        **({"required": required} if required else {}),
+                        **( {"required": required} if required else {} ),
                     },
                 })
             result = {"tools": tools}
@@ -790,7 +815,7 @@ def serve(server, inbound, outbound):
 
 def dispatch_command(command, **parameters):
     """Dispatch a firmware command via UART and return the response.
-    
+
     Internal function that maps MCP tool actions to firmware commands.
     """
     # Build command string from action and parameters

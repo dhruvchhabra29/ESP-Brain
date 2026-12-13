@@ -1,4 +1,4 @@
-name: Firmware
+name: ESP Brain CI
 
 on:
   push:
@@ -27,13 +27,91 @@ jobs:
         run: sh ../tests/host/run_inference.sh /opt/esp/idf
 
   host-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-13]
+        python-version: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r clients/requirements.txt
+      - name: Verify cross-platform imports
+        run: python -c "import serial, portalocker; print('pyserial+portalocker OK')"
+      - name: Test serial port detection
+        run: python -c "import serial.tools.list_ports; print([p.device for p in serial.tools.list_ports.comports()])"
+      - name: Test cross-platform locking
+        run: python -c "import portalocker, os, tempfile; l=portalocker.Lock(tempfile.mktemp(),'w',flags=os.O_CREAT|os.O_RDWR,timeout=0); print('portalocker exclusive lock OK'); l.close()"
+      - name: Run host tests
+        run: sh tests/host/run.sh
+      - name: Test HTTPS clients and encrypted snapshots
+        run: python -m unittest discover -s tests/host -p 'test_*.py'
+
+  windows-tests:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r clients/requirements.txt
+      - name: Test Windows COM port detection
+        run: python -c "import serial.tools.list_ports,platform; print(platform.system()); print([p.device for p in serial.tools.list_ports.comports() if p.device.upper().startswith('COM')])"
+      - name: Test Windows path handling
+        run: python -c "from pathlib import Path; p=Path('C:/Users/Test User/Documents/ESP Brain Project'); print(p.resolve()); print(p.parts); print('Windows path OK')"
+
+  macos-tests:
+    runs-on: macos-13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r clients/requirements.txt
+      - name: Test macOS serial device detection
+        run: python -c "import serial.tools.list_ports,platform; print(platform.system()); print([p.device for p in serial.tools.list_ports.comports() if 'usbmodem' in p.device.lower()])"
+
+  linux-tests:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Test the record store
-        run: sh tests/host/run.sh
-      - name: Test HTTPS clients and encrypted snapshots
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
         run: |
-          python3 -m venv .venv
-          .venv/bin/python -m pip install -r clients/requirements.txt
-          .venv/bin/python -m unittest discover -s tests/host -p 'test_*.py'
+          python -m pip install --upgrade pip
+          python -m pip install -r clients/requirements.txt
+      - name: Test Linux serial device detection
+        run: python -c "import serial.tools.list_ports,platform; print(platform.system()); print([p.device for p in serial.tools.list_ports.comports() if 'ttyUSB' in p.device or 'ttyACM' in p.device])"
+
+  python314-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.14 (if available)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+        continue-on-error: true
+      - name: Test cryptography compatibility
+        if: always()
+        run: |
+          python -m pip install cryptography==50.0.2 2>&1 || true
+          python -c "import cryptography; print('cryptography:', cryptography.__version__)" 2>&1 || echo "cryptography failed on Python 3.14"

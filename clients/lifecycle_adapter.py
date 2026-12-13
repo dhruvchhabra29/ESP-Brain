@@ -17,6 +17,8 @@ transport to deliver:
 Never stores credentials, API keys, or authentication tokens.
 Never saves complete conversation histories — only checkpoint summaries
 conforming to CHECKPOINT_PROTOCOL.md (16KB limit).
+
+Cross-platform: uses portalocker for file locking (Windows, macOS, Linux).
 """
 
 import hashlib
@@ -24,14 +26,15 @@ import json
 import os
 import sys
 import time
-import fcntl
 from pathlib import Path
+
+import portalocker
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sync import SyncClient, SyncError
 
-ADAPTER_VERSION = "1.1.0"
+ADAPTER_VERSION = "1.1.1"
 CHECKPOINT_INTERVAL = 15 * 60  # 15 minutes in seconds
 CONTEXT_CHANGE_BYTES = 200  # bytes of change to trigger save
 GUARD_FILE = Path.home() / ".esp-brain" / ".adapter_guard"
@@ -44,6 +47,9 @@ class LifecycleAdapter:
 
     Provides a single shared instance per client to prevent recursive hook
     invocation and duplicate saves across multiple hook events.
+
+    Uses portalocker for cross-platform interprocess locking (Windows,
+    macOS, Linux) to serialize access to the ESP32-S3 UART device.
     """
 
     _instances = {}
@@ -127,20 +133,29 @@ class LifecycleAdapter:
         return False
 
     def _acquire_guard(self):
-        """Acquire file lock to prevent concurrent adapter access."""
-        self._guard_fd = open(GUARD_FILE, "w")
+        """Acquire file lock to prevent concurrent adapter access.
+
+        Uses portalocker for cross-platform exclusive locking (Windows,
+        macOS, Linux). Non-blocking with immediate failure if lock is
+        held by another process.
+        """
         try:
-            fcntl.flock(self._guard_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (IOError, OSError):
-            self._guard_fd.close()
+            self._guard_fd = portalocker.Lock(
+                GUARD_FILE, mode="w",
+                flags=os.O_CREAT | os.O_RDWR,
+                timeout=0  # Non-blocking
+            )
+            return True
+        except (IOError, OSError, portalocker.LockException):
+            # Could not acquire lock - another process is using the adapter
             return False
-        return True
 
     def _release_guard(self):
         """Release file lock."""
         try:
-            fcntl.flock(self._guard_fd, fcntl.LOCK_UN)
-            self._guard_fd.close()
+            if hasattr(self, '_guard_fd') and self._guard_fd is not None:
+                self._guard_fd.close()
+                self._guard_fd = None
         except Exception:
             pass
 

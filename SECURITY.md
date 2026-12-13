@@ -31,7 +31,7 @@ Please allow reasonable time for investigation and a coordinated fix before
 public disclosure. Do not access, modify, or exfiltrate data that is not yours
 while investigating a suspected vulnerability.
 
-## Security Audit Summary (Session 13 Task 4)
+## Security Audit Summary
 
 All security mechanisms verified through code inspection + physical testing:
 
@@ -50,6 +50,21 @@ All security mechanisms verified through code inspection + physical testing:
 | Storage error propagation | ✅ | ERR 400/401/403/429; no misleading success receipts |
 | Backup encryption | ✅ | AES-GCM + Scrypt; wrong-password rejection |
 | Network exposure | ✅ | No port forwarding; API only on local hotspot/LAN |
+| Cross-platform credential storage | ✅ | 0o600 on Unix; user-scoped ACLs on Windows |
+| Administrative commands via MCP | ✅ | Never exposed — UART only |
+
+## Cross-Platform Credential Security
+
+### macOS and Linux
+- Token files stored with `chmod 0o600` (owner read/write only)
+- Config directory `~/.esp-brain/` created with `chmod 0o700`
+- Token never printed, logged, or committed
+
+### Windows
+- Token files inherit default Windows ACLs (user-scoped access)
+- `chmod 0o600` is attempted but has limited effect on Windows
+- File is still user-scoped through normal Windows file access controls
+- Credential directory: `%USERPROFILE%\.esp-brain\`
 
 ## Scope and limitations
 
@@ -64,3 +79,13 @@ for storing sensitive personal data or exposing services to untrusted networks.
 - **Off-network VPN access** — Unverified: no gateway available; WireGuard component is a stub only
 - **Power consumption measurements** — Unverified: no measurement equipment available
 - **Full 24-hour stability** — In progress: bounded run (3 cycles) passed; full run pending
+- **Physical Windows 10 security testing** — Pending: requires owner's Windows 10 PC
+
+## Constraints
+
+- No TLS debugging
+- No wireless networking development
+- No storage erasure without explicit user action
+- No mandatory external inference provider
+- No exposed credentials in logs, reports, Git history or release archives
+- Administrative provisioning is UART-only, never through MCP

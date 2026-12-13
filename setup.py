@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-ESP Brain V1.1 — Agent-Native Setup and Installation
+ESP Brain V1.1.1 — Cross-Platform Agent-Native Setup and Installation
 
 Universal entry point for installing and configuring ESP Brain as an
-agent-accessible hardware memory appliance.
+agent-accessible hardware memory appliance across Windows, macOS and Linux.
 
 Usage:
     python3 setup.py                 Interactive setup wizard
@@ -11,6 +11,7 @@ Usage:
     python3 setup.py --status        Show current integration status
     python3 setup.py --repair        Repair known configuration problems
     python3 setup.py --uninstall     Remove configuration and hooks
+    python3 setup.py --json          Structured JSON output (machine-readable)
 
 When invoked by an AI agent, this installer:
   - Detects the operating system, Python version, and installed AI agents
@@ -25,6 +26,8 @@ Never modifies firmware without explicit approval.
 Never stores credentials in version control or logs.
 Never erases or formats the user's USB drive.
 Preserves existing configurations and unrelated agent settings.
+Works on Windows 10, Windows 11, macOS (Apple Silicon and Intel),
+and Linux x64 / ARM64 without WSL, Docker or virtual machines.
 """
 
 import argparse
@@ -57,21 +60,34 @@ REPO_ROOT = Path(__file__).resolve().parent
 SUPPORTED_AGENTS = ("codex", "claude", "hermes")
 MIN_PYTHON = (3, 8)
 
+# Cross-platform lock file for serial transaction serialization
+UART_LOCK_PATH = Path.home() / ".esp-brain" / "uart.lock"
 
 # ════════════════════════════════════════════════════════════════════════════
 # System diagnostics
 # ════════════════════════════════════════════════════════════════════════════
 
 def detect_platform():
-    """Detect operating system and Python version."""
+    """Detect operating system, architecture and Python version.
+
+    Returns dict with:
+      system: 'Windows', 'Darwin' (macOS), 'Linux'
+      python_major/minor/patch: version components
+      architecture: 'x64', 'ARM64', etc.
+      is_windows, is_macos, is_linux: booleans
+    """
     system = platform.system()
     py = platform.python_version_tuple()
+    arch = platform.machine()
     return {
         "system": system,
+        "is_windows": system == "Windows",
+        "is_macos": system == "Darwin",
+        "is_linux": system == "Linux",
         "python_major": int(py[0]),
         "python_minor": int(py[1]),
         "python_patch": int(py[2]),
-        "architecture": platform.machine(),
+        "architecture": arch,
     }
 
 
@@ -85,25 +101,59 @@ def check_python_version():
 
 
 def check_serial_interfaces():
-    """List available serial interfaces."""
-    import glob
+    """List available serial interfaces using serial.tools.list_ports.
+
+    Cross-platform: supports Windows COM ports (including COM ports above COM9),
+    macOS /dev/cu.usbmodem*, Linux /dev/ttyUSB* and /dev/ttyACM*.
+
+    Does NOT assume missing hardware based on OS-specific mounted volumes.
+    """
+    import serial.tools.list_ports
     candidates = []
-    for pattern in ("/dev/cu.usbmodem*", "/dev/ttyUSB*", "/dev/ttyACM*", "/dev/ttyS*"):
-        candidates.extend(glob.glob(pattern))
+    try:
+        for port in serial.tools.list_ports.comports():
+            candidates.append(port.device)
+    except Exception:
+        pass
     return sorted(candidates)
 
 
 def check_esp32_connected(serial_ports):
-    """Check if an ESP Brain device appears connected."""
-    # ESP32-S3 typically appears as /dev/cu.usbmodem* on macOS
-    # or /dev/ttyUSB* / /dev/ttyACM* on Linux
-    esp_ports = [p for p in serial_ports if "usbmodem" in p or "ttyUSB" in p or "ttyACM" in p]
+    """Check if an ESP Brain device appears connected.
+
+    Detection strategy:
+    1. Try VID/PID matching (most reliable for ESP32-S3)
+    2. Fall back to name matching (usbmodem, ttyUSB, ttyACM, COM*)
+
+    Never selects an arbitrary serial device.
+    """
+    import serial.tools.list_ports
+    esp_ports = []
+
+    try:
+        ports = serial.tools.list_ports.comports()
+        for port in ports:
+            device = port.device
+            vid_pid_match = (
+                port.vid == 0x303A and port.pid == 0x1001
+            )
+            name_match = any(
+                kw in device.lower() or kw in (port.description or "").lower()
+                for kw in ("usbmodem", "ttyusb", "ttyacm", "esp32")
+            )
+            if vid_pid_match or name_match:
+                esp_ports.append(device)
+    except Exception:
+        pass
+
     return len(esp_ports) > 0, esp_ports
 
 
 def check_firmware_version(serial_port):
-    """Attempt to read firmware version from connected device."""
-    # This would require UART communication; for now return unknown
+    """Attempt to read firmware version from connected device.
+
+    This would require UART communication; for now return unknown.
+    """
     return "unknown"
 
 
@@ -120,18 +170,23 @@ def check_dependencies():
 
 
 def check_agents_installed():
-    """Check which AI agents are installed."""
+    """Check which AI agents are installed (cross-platform)."""
     agents = {}
-    # Codex
-    codex_config = Path.home() / ".codex" / "config.toml"
+    home = Path.home()
+
+    # Codex: Windows and Unix use ~/.codex/config.toml
+    codex_config = home / ".codex" / "config.toml"
     agents["codex"] = codex_config.exists()
-    # Claude Code
-    claude_config = Path.home() / ".config" / "claude-code" / "config.json"
-    claude_settings = Path.home() / ".config" / "claude-code" / "settings.local.json"
+
+    # Claude Code: ~/.config/claude-code/config.json or settings.local.json
+    claude_config = home / ".config" / "claude-code" / "config.json"
+    claude_settings = home / ".config" / "claude-code" / "settings.local.json"
     agents["claude"] = claude_config.exists() or claude_settings.exists()
-    # Hermes
-    hermes_mcp = Path.home() / ".hermes" / "mcp" / "esp-brain.json"
+
+    # Hermes: ~/.hermes/mcp/esp-brain.json
+    hermes_mcp = home / ".hermes" / "mcp" / "esp-brain.json"
     agents["hermes"] = hermes_mcp.exists()
+
     return agents
 
 
@@ -234,12 +289,30 @@ def format_doctor(results):
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Credential provisioning
+# Credential provisioning (cross-platform)
 # ════════════════════════════════════════════════════════════════════════════
 
 def compute_client_digest(token: str) -> str:
     """Compute SHA-256 digest of a token for client-grant provisioning."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def secure_write_token(token: str):
+    """Write token to secure file with platform-appropriate permissions.
+
+    On macOS/Linux: chmod 0o600 (owner read/write only).
+    On Windows: file inherits default ACLs (user-only access typical).
+    Never prints or logs the raw token.
+    """
+    CONFIG_DIR.mkdir(mode=0o700, exist_ok=True)
+    token_path = CONFIG_DIR / "token.txt"
+    token_path.write_text(token + "\n")
+    try:
+        token_path.chmod(0o600)
+    except OSError:
+        # On Windows, chmod has limited effect but file is still user-scoped
+        pass
+    return token_path
 
 
 def provision_agent_credential(link, client_name, project, role="read-contribute"):
@@ -272,7 +345,7 @@ def provision_agent_credential(link, client_name, project, role="read-contribute
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Project identity and isolation
+# Project identity and isolation (cross-platform)
 # ════════════════════════════════════════════════════════════════════════════
 
 def detect_project_identity():
@@ -280,6 +353,9 @@ def detect_project_identity():
 
     Uses git remote URL, directory name, and any existing ESP Brain
     project configuration to determine a stable project scope identifier.
+
+    Project identity is repository-based (not path-dependent) so that
+    the same project works across Windows and macOS paths.
     """
     repo_root = Path(__file__).resolve().parent.parent if "__file__" in dir() else Path.cwd()
 
@@ -319,7 +395,10 @@ def save_project_identity(project_id, project_name=None, topic="general"):
 
     with project_file.open("w") as f:
         json.dump(projects, f, indent=2)
-    project_file.chmod(0o600)
+    try:
+        project_file.chmod(0o600)
+    except OSError:
+        pass
 
 
 def load_project_identity(project_id=None):
@@ -336,7 +415,6 @@ def load_project_identity(project_id=None):
 
     if project_id and project_id in projects:
         return projects[project_id]
-    # Return first project if none specified
     if projects:
         first_id = next(iter(projects))
         return projects[first_id]

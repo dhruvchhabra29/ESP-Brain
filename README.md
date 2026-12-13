@@ -19,7 +19,7 @@ Then tell your AI agent (Codex, Claude Code, or Hermes):
 
 The agent will read [AGENTS.md](AGENTS.md), run the installer, provision
 credentials, configure MCP, install lifecycle hooks, and verify everything
-works with `python3 setup.py --doctor`.
+works with `python3 setup.py --doctor` (macOS/Linux) or `python setup.py --doctor` (Windows).
 
 ## Supported AI Agents
 
@@ -31,7 +31,7 @@ works with `python3 setup.py --doctor`.
 
 ## What Gets Installed
 
-When you run `python3 setup.py`:
+When you run `python3 setup.py` (macOS/Linux) or `python setup.py` (Windows):
 
 1. **Device endpoint and certificate** — Connect to your ESP32-S3
 2. **Client credentials** — Provisioned via `client-grant` on the device
@@ -46,14 +46,21 @@ When you run `python3 setup.py`:
 |-----------|-------------|
 | Microcontroller | ESP32-S3 N16R8 (16 MB flash, 8 MB PSRAM) |
 | Storage | FAT32 USB drive on ESP32-S3 USB OTG port |
-| Host | macOS or Linux (Python 3.8+) |
-| Serial | /dev/cu.usbmodem* (macOS) or /dev/ttyUSB* (Linux) |
+| Host | Windows 10/11, macOS (Apple Silicon and Intel), Linux x64/ARM64 |
+| Serial | COM ports (Windows), /dev/cu.usbmodem* (macOS), /dev/ttyUSB*/ttyACM* (Linux) |
 
 ## Supported Platforms
 
-- **macOS**: Fully supported (tested on Apple Silicon M4 Pro)
-- **Linux**: Supported (tested on Debian)
-- **Windows**: Not yet supported
+| Platform | Status | Notes |
+|----------|--------|-------|
+| Windows 10 22H2 x64 | Supported | Native Python, no WSL/Docker required |
+| Windows 11 x64 | Supported | Native Python, no WSL/Docker required |
+| macOS Apple Silicon | Supported | Tested on M4 Pro |
+| macOS Intel | Supported | |
+| Linux x64 | Supported | Tested on Debian |
+| Linux ARM64 | Supported | Includes Raspberry Pi |
+| Windows ARM64 | Untested | |
+| WSL2 | Untested | |
 
 ## Build and Test (Development Mode)
 
@@ -67,8 +74,10 @@ If you're modifying ESP Brain firmware or host code:
 idf.py -C firmware set-target esp32s3
 idf.py -C firmware build
 
-# Flash
-idf.py -C firmware -p /dev/cu.usbmodemXXXX flash
+# Flash (use correct serial port for your OS)
+idf.py -C firmware -p /dev/cu.usbmodemXXXX flash   # macOS
+idf.py -C firmware -p /dev/ttyUSB0 flash            # Linux
+idf.py -C firmware -p COM3 flash                    # Windows
 
 # Run host tests
 sh tests/host/run.sh
@@ -113,6 +122,17 @@ When lifecycle hooks are installed, your agent automatically:
 - **Saves before compaction** and session exit
 - **Retries offline** when the device reconnects
 
+## Cross-Platform Memory Portability
+
+The same physical ESP Brain device works when moved between Windows and macOS.
+Project identity is repository-based (not path-dependent), so a project at:
+
+- `/Users/user/Documents/project` (macOS)
+- `C:\Users\User\Documents\project` (Windows)
+
+resolves to the same approved memory scope when they represent the same
+repository or configured project.
+
 ## Project Isolation
 
 Each project has its own memory scope. Set up ESP Brain in each project
@@ -121,7 +141,8 @@ explicitly configured with the same project ID.
 
 ## Security
 
-- Credentials stored in `~/.esp-brain/token.txt` (owner-only, 0o600)
+- Credentials stored in `~/.esp-brain/token.txt` (owner-only: 0o600 on Unix;
+  user-scoped ACLs on Windows)
 - Each agent gets independent, least-privilege credentials
 - Admin UART commands are never exposed through MCP
 - Invalid credentials: ERR 401; wrong project scope: ERR 403
@@ -132,11 +153,10 @@ explicitly configured with the same project ID.
 
 | Limitation | Details |
 |------------|---------|
-| Windows | Not yet supported |
 | 24-hour stability | Bounded run tested; full 24-hour pending |
-| Physical full-vault test | Limited by UART throughput |
 | Physical encrypted restore | Unverified — no second USB drive |
 | Off-network VPN | Unverified — no gateway |
+| Physical Windows 10 testing | Pending — requires owner's Windows 10 PC |
 
 ## License
 
@@ -145,6 +165,8 @@ Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 ## Links
 
 - **Repository:** https://github.com/dhruvchhabra29/ESP-Brain
+- **Release v1.1.1:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v1.1.1
+- **Release v1.1.0:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v1.1.0
 - **Release v1.0.0:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v1.0.0
 - **Release v0.1.0-alpha:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v0.1.0-alpha
 - **Issues:** https://github.com/dhruvchhabra29/ESP-Brain/issues

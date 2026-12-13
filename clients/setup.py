@@ -20,6 +20,7 @@ import argparse
 import getpass
 import json
 import os
+import platform
 import shutil
 import stat
 import sys
@@ -38,7 +39,15 @@ HOOKS_DIR = Path(__file__).resolve().parent / "hooks"
 DEFAULT_ENDPOINT = "https://192.168.4.1"
 DEFAULT_PORT = 443
 
-ADAPTER_VERSION = "1.1.0"
+ADAPTER_VERSION = "1.1.1"
+
+# Cross-platform Python executable (python3 on Unix, python/py on Windows)
+PYTHON_EXE = sys.executable if sys.executable else (
+    "py" if platform.system() == "Windows" else "python3"
+)
+
+# UART lock file path for cross-process serialization (cross-platform)
+UART_LOCK_PATH = CONFIG_DIR / "uart.lock"
 
 
 def ensure_config_dir():
@@ -142,7 +151,7 @@ def configure_mcp(agent_type, project, client_name, token, endpoint, trust_file)
     mcp_config = {
         "mcpServers": {
             "esp-brain": {
-                "command": "python3",
+                "command": PYTHON_EXE,
                 "args": [
                     str(Path(__file__).resolve().parent / "mcp_usb_server.py"),
                     "--client", client_name,
@@ -595,6 +604,26 @@ def cmd_check(args):
     # Test connection
     ok, info = test_connection_with_config(config)
     print(f"\nConnection: {'OK' if ok else 'FAILED'} ({info})")
+
+    # Serial port detection (cross-platform)
+    try:
+        import serial.tools.list_ports
+        ports = list(serial.tools.list_ports.comports())
+        esp_ports = []
+        for port in ports:
+            device = port.device
+            desc = (port.description or "").lower()
+            vid_pid = port.vid == 0x303A and port.pid == 0x1001
+            name_match = any(
+                kw in device.lower() or kw in desc
+                for kw in ("usbmodem", "ttyusb", "ttyacm", "esp32")
+            )
+            if vid_pid or name_match:
+                esp_ports.append(device)
+        print(f"\nSerial ports detected: {len(ports)}")
+        print(f"ESP Brain devices: {esp_ports if esp_ports else 'none found'}")
+    except Exception as e:
+        print(f"\nSerial detection: unavailable ({e})")
 
     # Queue status
     try:

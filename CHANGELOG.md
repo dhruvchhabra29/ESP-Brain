@@ -5,7 +5,34 @@ All notable changes to ESP Brain will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [v1.0.0] — 2026-12-11 — Release Candidate
+## [v1.1.1] — 2026-12-13 — Universal Cross-Platform Compatibility
+
+### Added
+- **Native Windows 10/11 support** — Cross-platform serial transport via `serial.tools.list_ports` (COM ports including COM10-COM256)
+- **Cross-platform process locking** — `portalocker` replaces `fcntl.flock` for Windows, macOS, and Linux
+- **Cross-platform credential storage** — Windows user-scoped ACLs; Unix 0o600 file permissions
+- **Cross-platform Python executable** — `sys.executable` on all platforms; `py` fallback on Windows
+- **Cross-platform serial device detection** — VID/PID matching and name-based detection (COM ports, usbmodem, ttyUSB, ttyACM)
+- **Cross-platform CI matrix** — GitHub Actions with Windows Server 2022, macOS 13, Ubuntu 24.04; Python 3.11 and 3.12
+- **Python 3.14 cryptography issue** — Documented and investigated in CI; recommends Python 3.11/3.12
+- **Project memory portability** — Repository-based project identity works across Windows and macOS paths
+- **Hook commands** — `python` instead of `python3` in hooks.json for Windows compatibility
+
+### Changed
+- Serial device detection: Replaced hardcoded `/dev/` glob patterns with `serial.tools.list_ports.comports()`
+- Interprocess locking: Replaced `fcntl.flock` (Unix-only) with `portalocker` (cross-platform)
+- Python executable: Changed `python3` to cross-platform `PYTHON_EXE` in MCP configuration
+- File permissions: `chmod 0o600` with graceful fallback on Windows
+- Agent hook paths: Cross-platform path handling via `pathlib`
+- ADAPTER_VERSION bumped to 1.1.1 in setup.py and clients/setup.py
+
+### Preserved
+- Genesis tag `v0.1.0-alpha` preserved untouched
+- V1.0.0 release preserved
+- V1.1.0 release preserved
+- V1.0/V1.1 firmware binaries reused unchanged (host-side changes only)
+
+## [v1.1.0] — 2026-12-13 — Universal Auto Memory
 
 ### Added
 - **Universal AI Memory architecture** — Provider-independent memory appliance: connected AI assistant provides reasoning/summarization; ESP Brain provides persistent storage, retrieval, authorization, provenance, versioning and recovery

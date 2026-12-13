@@ -1,73 +1,84 @@
 # ESP Brain — User Installation Guide
 
-**Version:** v1.0.0  
-**Date:** 2026-12-12
+**Version:** v1.1.1 — Universal Cross-Platform Compatibility  
+**Date:** 2026-12-13
 
 ---
 
 ## Prerequisites
 
-- **Hardware:** ESP32-S3 N16R8 (16 MB flash, 8 MB PSRAM) with USB OTG support
-- **USB Drive:** FAT32 formatted (for device storage)
-- **Host:** macOS or Linux with Python 3.9+
-- **ESP-IDF:** v5.5.6 installed
+| Component | Requirement |
+|-----------|-------------|
+| Hardware | ESP32-S3 N16R8 (16 MB flash, 8 MB PSRAM) with USB OTG support |
+| USB Drive | FAT32 formatted (for device storage) |
+| Host OS | Windows 10 22H2+, Windows 11, macOS (Apple Silicon or Intel), Linux x64/ARM64 |
+| Python | 3.11+ (3.12 recommended). Python 3.14 has a known cryptography dependency issue |
+| ESP-IDF | v5.5.6 (only needed for firmware development, not installation) |
 
 ---
 
 ## 1. First-Time Installation
 
-### 1.1 Clone and Build Firmware
+### 1.1 Clone the Repository
 
 ```bash
+# macOS / Linux
 git clone https://github.com/dhruvchhabra29/ESP-Brain
 cd ESP-Brain
-git checkout v1-completion
 
+# Windows (Command Prompt or PowerShell)
+git clone https://github.com/dhruvchhabra29/ESP-Brain
+cd ESP-Brain
+```
+
+### 1.2 Build and Flash Firmware (Optional)
+
+If your ESP32-S3 already has V1.0/V1.1 firmware, skip this step. The V1.1 firmware binaries are reused from V1.0.0 and verified.
+
+```bash
 # Activate ESP-IDF environment
-source esp-env.sh
+source esp-env.sh          # macOS/Linux
+# or: esp-env.bat          # Windows
 
 # Build firmware
 idf.py -C firmware build
 
-# Flash to ESP32-S3 (replace PORT with your device)
-idf.py -C firmware -p /dev/cu.usbmodem5AB90796581 flash
+# Flash to ESP32-S3
+# macOS:
+idf.py -C firmware -p /dev/cu.usbmodemXXXX flash
+# Linux:
+idf.py -C firmware -p /dev/ttyUSB0 flash
+# Windows:
+idf.py -C firmware -p COM3 flash
 ```
 
-### 1.2 Provision Device Clients
+### 1.3 Provision Device Clients
 
-After flashing, connect via serial (115200 baud):
+After flashing, connect via serial (115200 baud, 8N1, DTR=0, RTS=0):
 
 ```bash
-# Using idf.py monitor
-idf.py -C firmware -p /dev/cu.usbmodem5AB90796581 monitor
+# macOS:
+idf.py -C firmware -p /dev/cu.usbmodemXXXX monitor
+# Linux:
+idf.py -C firmware -p /dev/ttyUSB0 monitor
+# Windows:
+idf.py -C firmware -p COM3 monitor
 ```
 
 On the device console, provision clients for each AI assistant:
 
 ```bash
-# Provision Hermes client (admin access)
-client-grant hermes esp-brain-v1 admin aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+# Provision Hermes client (read-contribute access)
+client-grant hermes esp-brain-v1 read-contribute <sha256_digest>
 
-# Provision Codex client (read + contribute)
-client-grant codex esp-brain-v1 read-contribute bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+# Provision Codex client (read-contribute access)
+client-grant codex esp-brain-v1 read-contribute <sha256_digest>
 
-# Provision Claude Code client (read + contribute)
-client-grant claude esp-brain-v1 read-contribute cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+# Provision Claude Code client (read-contribute access)
+client-grant claude esp-brain-v1 read-contribute <sha256_digest>
 ```
 
-**Note:** Each client gets a unique 64-character hex token. Save these securely.
-
-### 1.3 Start Hotspot (for HTTPS API access)
-
-```bash
-# On device console - start saved hotspot profile or create new one
-link-resume
-# OR for first time:
-link-start <size>
-# ... paste WiFi configuration frame ...
-```
-
-The hotspot will be available at `https://192.168.4.1` with the device certificate.
+**Note:** Each client gets a unique 64-character hex token. The SHA-256 digest is computed locally by the installer — raw tokens are never sent to the device.
 
 ---
 
@@ -76,406 +87,230 @@ The hotspot will be available at `https://192.168.4.1` with the device certifica
 ### 2.1 Install Client Tools
 
 ```bash
+# macOS / Linux
 cd ESP-Brain
-source esp-env.sh
 pip3 install -r clients/requirements.txt
+
+# Windows
+cd ESP-Brain
+pip install -r clients/requirements.txt
 ```
 
-### 2.2 Configure Assistant (using `esp-brain setup`)
+### 2.2 Run the Setup Wizard
+
+The setup wizard automatically detects your OS, Python version, serial devices,
+installed AI agents, and existing configuration.
+
+**macOS / Linux:**
+```bash
+python3 setup.py
+```
+
+**Windows:**
+```cmd
+python setup.py
+```
+
+Or for a specific agent:
 
 ```bash
-# For Hermes
-python3 -m clients.setup --agent hermes
+# macOS / Linux
+python3 setup.py --agent hermes
+python3 setup.py --agent codex
+python3 setup.py --agent claude
 
-# For Codex
-python3 -m clients.setup --agent codex
-
-# For Claude Code
-python3 -m clients.setup --agent claude
+# Windows
+python setup.py --agent hermes
+python setup.py --agent codex
+python setup.py --agent claude
 ```
 
 The setup wizard will:
-1. Ask for device endpoint (default: `https://192.168.4.1`)
-2. Ask for device certificate path (e.g., `cert.pem`)
-3. Test device connectivity
-4. Detect installed AI agents
-5. Configure MCP server for each agent
-6. Save configuration to `~/.esp-brain/config.json` (owner-only permissions)
 
-### 2.3 Manual Configuration (Alternative)
+1. Detect operating system and architecture
+2. Check Python version and dependencies
+3. Scan for connected ESP32-S3 serial devices (cross-platform)
+4. Test device connectivity
+5. Detect installed AI agents (Codex, Claude Code, Hermes)
+6. Provision credentials via `client-grant` (UART only)
+7. Configure MCP server for each agent
+8. Install lifecycle hooks for automatic context management
+9. Save configuration to `~/.esp-brain/config.json` (owner-only permissions)
 
-Create `~/.esp-brain/config.json`:
+### 2.3 Non-Interactive / Agent-Driven Setup
 
-```json
-{
-  "endpoint": "https://192.168.4.1",
-  "trust_file": "/path/to/cert.pem",
-  "client": "hermes",
-  "project": "esp-brain-v1",
-  "token_file": "/home/user/.esp-brain/token.txt",
-  "auto_save": true,
-  "checkpoint_interval": 15
-}
-```
+When invoked by an AI agent, the installer reads the hook event from stdin and
+configures automatically. The agent should:
 
-Save token to `~/.esp-brain/token.txt` (64 hex chars, owner-only: `chmod 600`).
+1. Read [AGENTS.md](AGENTS.md)
+2. Run `python3 setup.py --doctor` to check prerequisites
+3. Run `python3 setup.py` to start installation
+4. Approve credential provisioning and hook installation when prompted
+5. Run `python3 setup.py --doctor` again to verify
 
 ---
 
-## 3. Adding a Project
+## 3. Cross-Platform Serial Detection
 
-Projects provide isolated namespaces. Each client is granted access to specific projects.
+ESP Brain uses `serial.tools.list_ports` for cross-platform device detection:
 
-```bash
-# On device console - grant client access to new project
-client-grant hermes my-project admin aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-client-grant codex my-project read-contribute bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-```
+| Platform | Device Pattern | Example |
+|----------|---------------|---------|
+| Windows | COM1–COM256 | `COM3`, `COM10`, `COM256` |
+| macOS | /dev/cu.usbmodem* | `/dev/cu.usbmodem5AB90796581` |
+| Linux | /dev/ttyUSB*, /dev/ttyACM* | `/dev/ttyUSB0`, `/dev/ttyACM0` |
 
-Update `~/.esp-brain/config.json`:
-```json
-{
-  "project": "my-project",
-  "topic": "general"
-}
-```
+The correct ESP32-S3 device is detected using hardware identifiers (VID/PID)
+and name matching. An arbitrary serial device is never selected.
+
+When opening or closing serial connections, RTS/DTR are left disabled to
+prevent unintended ESP32-S3 hardware resets.
 
 ---
 
-## 4. Enabling Automatic Context Saving
+## 4. Cross-Platform Project Memory Portability
 
-### 4.1 Hermes Integration
+The same physical ESP Brain device works when moved between Windows and macOS.
+Project identity is repository-based (not path-dependent):
 
-The `hermes_integration.py` module provides automatic context management:
+| macOS Path | Windows Path | Same Memory Scope? |
+|------------|--------------|-------------------|
+| `/Users/user/Documents/project` | `C:\Users\User\Documents\project` | Yes (same repo) |
 
-```python
-from clients.hermes_integration import (
-    hermes_session_start,
-    hermes_save_checkpoint,
-    hermes_session_end,
-    hermes_periodic_save,
-    hermes_flush_pending
-)
-
-# At session startup
-result = hermes_session_start(
-    objective="Implement feature X",
-    requirements=["Req 1", "Req 2"]
-)
-if result["restored"]:
-    print(f"Restored context: {result['message']}")
-
-# After significant task completion
-hermes_save_checkpoint(
-    objective="Implement feature X",
-    completed_work=["Implemented core logic", "Added tests"],
-    decisions=["Used pattern Y"],
-    next_actions=["Integrate with API"],
-    files_modified=["src/feature.py", "tests/test_feature.py"]
-)
-
-# Periodic save (call every ~15 min during active work)
-hermes_periodic_save(
-    objective="Implement feature X",
-    completed_work=["Implemented core logic", "Added tests"],
-    decisions=["Used pattern Y"],
-    next_actions=["Integrate with API"]
-)
-
-# At session end
-hermes_session_end(
-    objective="Implement feature X",
-    completed_work=["Implemented core logic", "Added tests", "Integrated with API"],
-    decisions=["Used pattern Y"],
-    next_actions=["Deploy to staging"]
-)
-
-# Flush any pending checkpoints (e.g., after network restore)
-hermes_flush_pending()
-```
-
-### 4.2 Codex Integration
-
-**MCP Server (Recommended for Codex v0.175.0+):**
-```bash
-# Start MCP server (stdio)
-python3 -m clients.mcp_server \
-  --client codex \
-  --project esp-brain-v1 \
-  --trust cert.pem \
-  --token-file ~/.esp-brain/token.txt
-```
-
-Register in Codex MCP configuration (`~/.codex/mcp.json`):
-```json
-{
-  "mcpServers": {
-    "esp-brain": {
-      "command": "python3",
-      "args": [
-        "/path/to/ESP-Brain/clients/mcp_server.py",
-        "--client", "codex",
-        "--project", "esp-brain-v1",
-        "--trust", "/path/to/cert.pem",
-        "--token-file", "~/.esp-brain/token.txt"
-      ]
-    }
-  }
-}
-```
-
-**Available MCP Tools for Codex:**
-- `brain_context` — Compile project context (keyword/hybrid search)
-- `brain_search` — Find authorized inbox/wiki records
-- `brain_restore` — Restore saved checkpoint
-- `brain_save` — Save checkpoint to durable storage
-- `brain_contribute` — Submit source report with receipt
-
-**⚠️ Known Limitation:** HTTPS/TLS device API currently fails with `ConnectionResetError` during handshake (ESP32 `esp_https_server` + mbedTLS). MCP tools discover correctly but cannot execute remote calls via hotspot. Workaround: Use UART for direct device access, or wait for firmware fix.
-
-**CLI Alternative (Instruction-Assisted):**
-```bash
-# Preview report locally
-python3 -m clients.codex_integration --project esp-brain-v1 --topic storage \
-  --report-file codex_report.json --dry-run
-
-# Submit to ESP Brain (via UART)
-python3 -m clients.codex_integration --project esp-brain-v1 --topic storage \
-  --report-file codex_report.json --send --client codex --trust cert.pem
-```
-
-### 4.3 MCP Server (for Hermes, Claude Code, Generic)
-
-```bash
-# Start MCP server (stdio)
-python3 -m clients.mcp_server \
-  --client hermes-reader \
-  --project esp-brain-v1 \
-  --trust cert.pem \
-  --token-file ~/.esp-brain/token.txt
-```
-
-Register in your AI assistant's MCP configuration:
-```json
-{
-  "mcpServers": {
-    "esp-brain": {
-      "command": "python3",
-      "args": [
-        "/path/to/ESP-Brain/clients/mcp_server.py",
-        "--client", "hermes-reader",
-        "--project", "esp-brain-v1",
-        "--trust", "/path/to/cert.pem",
-        "--token-file", "~/.esp-brain/token.txt"
-      ]
-    }
-  }
-}
-```
-
-**Available MCP Tools:**
-- `brain_context` - Compile project context
-- `brain_search` - Search records
-- `brain_restore` - Restore checkpoint
-- `brain_save` - Save checkpoint
-- `brain_contribute` - Submit source report
-
-**⚠️ Known Limitation:** HTTPS/TLS hotspot API fails during handshake — all MCP tools will fail with "The scoped device request failed" when attempting remote calls. UART-based operations work correctly.
+To enroll a project explicitly, run setup in that project directory with a
+unique project ID. Memory is not automatically captured for unrelated projects.
 
 ---
 
-## 5. Checking Synchronization Status
+## 5. Management Commands
 
-### 5.1 Device Status
-
-```bash
-# On device console
-status
-
-# Output example:
-# SEARCH_INDEX status=rebuilt scanned=1413 indexed=1412 rejected=0 error=0
-# STATE READY
-```
-
-### 5.2 Client Health Check
-
-```python
-from clients.sync import SyncClient
-from clients.brainlink import BrainLink
-
-link = BrainLink(
-    "https://192.168.4.1",
-    "hermes",
-    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "cert.pem"
-)
-client = SyncClient(link, "hermes", "token", "cert.pem", Path("~/.hermes/esp-brain"))
-health = client.device_health()
-print(f"Storage: {health}")
-```
-
-### 5.3 Check Pending Queue
-
-```python
-pending = client.queue_length()
-print(f"Pending checkpoints: {pending}")
-```
+| Command | Description |
+|---------|-------------|
+| `python3 setup.py` / `python setup.py` | Interactive setup wizard |
+| `python3 setup.py --doctor` / `python setup.py --doctor` | Full diagnostics (PASS/FAIL/BLOCKED/NOT APPLICABLE) |
+| `python3 setup.py --status` / `python setup.py --status` | Agent integration status |
+| `python3 setup.py --repair` / `python setup.py --repair` | Repair configuration problems |
+| `python3 setup.py --check` / `python setup.py --check` | Verify configuration |
+| `python3 setup.py --uninstall` / `python setup.py --uninstall` | Safe removal (preserves device memory) |
+| `python3 setup.py --json` / `python setup.py --json` | Structured JSON output |
 
 ---
 
-## 6. Switching Between Assistants
+## 6. Enabling Automatic Context Saving
 
-Each assistant uses its own client credential. No shared context files.
+Once hooks are installed, each agent automatically:
+
+1. **Restores context** on session start (reads latest checkpoint)
+2. **Saves checkpoints** after meaningful work (Write, Edit, apply_patch)
+3. **Saves periodically** (every 15 minutes when context changes)
+4. **Saves before compaction** (prevents context loss)
+5. **Saves on session exit** (final checkpoint)
+6. **Retries offline** (queues checkpoints when device is disconnected)
+
+---
+
+## 7. Checking Synchronization Status
 
 ```bash
-# Assistant A (Hermes) - saves checkpoint
+# macOS / Linux
+python3 setup.py --doctor
+python3 setup.py --status
+
+# Windows
+python setup.py --doctor
+python setup.py --status
+```
+
+Device health can also be checked via the MCP `brain_context` tool or directly
+on the device console with the `status` command.
+
+---
+
+## 8. Switching Between Assistants
+
+Each assistant uses its own client credential. Project isolation is enforced
+(ERR 403 for cross-project access). No shared local files — all context flows
+through ESP Brain.
+
+```bash
+# Assistant A (Codex) saves checkpoint
 # ... work happens ...
-hermes_session_end(...)
+# Automatic save via native hook
 
-# Assistant B (Codex) - restores and continues
-# Uses its own credential (codex / bbbb...)
-# Restores latest checkpoint via MCP or REST API
-result = client.restore_checkpoint("esp-brain-v1", "general")
-# Continues work...
+# Assistant B (Claude Code) restores and continues
+# Uses its own credential (claude / different digest)
+# Automatic restore on session start
 ```
-
-**Key Points:**
-- Each assistant has unique client credential
-- Project isolation enforced (ERR 403 if wrong project)
-- Revoked clients denied (ERR 401)
-- No shared local files - all context via ESP Brain
 
 ---
 
-## 7. Recovering Unsynchronized Checkpoints
+## 9. Recovering Unsynchronized Checkpoints
 
 If the device is unreachable during a save, checkpoints are queued locally:
 
 ```python
-# Check pending queue
-pending = client.queue_length()
+from clients.sync import SyncClient
 
-# Flush when connectivity restored
-saved, failed = client.flush_queue()
-print(f"Synced: {saved}, Failed: {failed}")
-
-# View receipts (durable proof of storage)
-receipts = client.get_receipts()
-for source_id, receipt in receipts.items():
-    print(f"  {source_id}: {receipt['receipt']['status']} at {receipt['timestamp']}")
+pending = client.queue_length()  # Count pending items
+saved, failed = client.flush_queue()  # Retry on reconnection
+receipts = client.get_receipts()  # Durable proof of storage
 ```
 
-**Receipt Verification:**
-- Each save returns `record_id`, `sha256`, `size`
-- Re-submitting same `source_id` returns `replayed` status
-- Device-side deduplication prevents duplicates
+Each save returns `record_id`, `sha256`, `size`. Re-submitting the same
+`source_id` returns `replayed` status (duplicate-safe).
 
 ---
 
-## 8. Revoking Agent Access
+## 10. Revoking Agent Access
 
 ```bash
-# On device console
+# On device console (UART, 115200 baud)
 client-revoke codex
-
-# Verify revoked
-client-grant codex esp-brain-v1 read-contribute bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-# Returns: ERR 401 invalid client credential (if re-provisioning with same name)
 ```
 
----
-
-## 9. Troubleshooting
-
-| Issue | Solution |
-|-------|----------|
-| `Connection refused` | Hotspot not running. Run `link-resume` or `link-start` on device. |
-| `ERR 401 invalid client credential` | Token mismatch. Re-provision with `client-grant`. |
-| `ERR 403 project scope denied` | Client not granted access to project. Run `client-grant <client> <project> <role> <token>`. |
-|| `ERR 429` | Rate limited. Wait and retry (auto-handled by client). |
-|| `ENFILE errors` | Too many open files. Restart device. |
-|| Checkpoint save fails | Check device connectivity. Pending queue auto-retries on reconnect. |
-|| No records found | Verify correct project/topic. Check `inbox-find` on device. |
-|| `ConnectionResetError` on HTTPS | TLS handshake fails on ESP32 hotspot. Use UART for direct access; fix in next firmware. |
+After revocation, the client receives ERR 401 for all subsequent operations.
 
 ---
 
-## 10. Verified Capabilities & Limitations
+## 11. Troubleshooting
 
-### ✅ Verified (Physical Testing)
-- Ingestion with durable receipts (`INBOX_SAVED`/`INBOX_REPLAY`)
-- Replay returns `INBOX_REPLAY` with same record ID
-- Reboot persistence (records survive power cycle)
-- Project isolation (ERR 403 cross-project)
-- Client revocation (ERR 401 after revoke)
-- Checkpoint save/restore via UART and REST
-- Client-find, client-context with keyword search
-- Keeper maintenance bounded to ~1s slices
-- 1400+ indexed entries on device
-- **MCP tool discovery and protocol** — 5 tools discovered (brain_context, brain_search, brain_restore, brain_save, brain_contribute)
-- **Hermes automatic hooks** — Session startup, post-task, periodic, pre-compaction, session exit, offline queue
-
-### ⚠️ Known Limitations
-- Hybrid retrieval ~8s worst case (2s margin vs 10s deadline)
-- Host serial latency ~15s overhead (device meets 10s internally)
-- UART throughput limits physical full-vault test (~8s/record)
-- **HTTPS/TLS hotspot API fails during handshake** — MCP tools discover but cannot execute remote calls via hotspot; blocks Codex/Claude Code from automatic remote checkpoint operations
-
-### ❌ Explicitly Unverified
-- **Physical encrypted restoration** — No second USB drive available
-- **Off-network VPN access** — No gateway; WireGuard stub only
-- **Power consumption measurements** — No measurement equipment
-- **Full 24-hour stability** — Bounded runs pass; 24h not yet completed
+| Problem | Likely Cause | Solution |
+|---------|--------------|----------|
+| Device not found | USB not connected | Connect ESP32-S3 via USB OTG |
+| No COM ports detected | Driver not installed | Install ESP32-S3 USB-to-UART driver |
+| COM port above COM9 | Windows COM port enumeration | Supported — COM1-COM256 |
+| ERR 401 | Invalid credential | Re-provision via `client-grant` |
+| ERR 403 | Wrong project scope | Use correct project ID |
+| ERR 503 | Storage unavailable | Connect USB drive to ESP32-S3 |
+| Hooks not firing | Not trusted | Approve hooks in agent settings |
+| Offline queue full | Device disconnected | Reconnect and run `--repair` |
+| Python 3.14 import error | cryptography incompatibility | Use Python 3.11 or 3.12 |
+| `chmod 600` not effective | Windows ACLs differ | File is user-scoped on Windows |
 
 ---
 
-## 11. Commands Quick Reference
+## 12. Commands Quick Reference
 
 ### Device Console (UART, 115200 baud)
-```bash
-# Storage
-inbox-add <project> <topic> <contributor> <source_id> <created> <evidence> <size> <title>
-inbox-read <record_id>
-inbox-find <offset> <keyword>
-status
-metrics
 
-# Clients
-client-grant <name> <project> <role> <token>
-client-revoke <name>
-
-# Checkpoints
-client-checkpoint <client> <token> <project> <topic> * json 4096 current - -
-client-restore <client> <token> <project> <topic> latest
-
-# Hotspot
-link-resume
-link-start <size>  # + frame
-link-status
-
-# Keeper
-keeper-status
-keeper-prepare <record_id>
-keeper-review <record_id>
-keeper-apply <record_id>
-```
+| Command | Purpose |
+|---------|---------|
+| `client-grant <name> <project> <role> <digest>` | Provision client credentials |
+| `client-revoke <name>` | Revoke client access |
+| `client-checkpoint <name> <token> <project> <topic> * json 4096 current` | Save checkpoint |
+| `client-restore <name> <token> <project> <topic> latest` | Restore checkpoint |
+| `status` | Device status |
+| `health` | Device health |
 
 ### Host Commands
-```bash
-# Setup
-python3 -m clients.setup [--check|--uninstall|--agent <hermes|codex|claude>]
 
-# Direct REST (via brainlink)
-python3 -m clients.brainlink --endpoint https://192.168.4.1 \
-  --client hermes --trust cert.pem <action> <request.json>
-
-# MCP Server
-python3 -m clients.mcp_server --client <name> --project <project> \
-  --trust cert.pem --token-file ~/.esp-brain/token.txt
-
-# Sync utilities
-python3 -c "from clients.sync import SyncClient; c=SyncClient(...); print(c.device_health())"
-```
+| Command | Purpose |
+|---------|---------|
+| `python3 setup.py --doctor` | Full diagnostics |
+| `python3 setup.py --status` | Integration status |
+| `python3 setup.py --repair` | Repair configuration |
+| `python3 setup.py --uninstall` | Safe removal |
+| `python3 -m unittest discover -s tests/host` | Run Python tests |
 
 ---
 
