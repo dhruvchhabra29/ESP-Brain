@@ -706,10 +706,12 @@ static int write_file(const char *path, const void *data, size_t size)
     ++record_io_stats.write_opens;
     int error = 0;
     errno = 0;
-    if (fwrite(data, 1, size, file) != size || fflush(file) != 0) {
-        error = errno ? errno : EIO;
-    } else if (sync_file(file, 0) != 0) {
-        error = errno;
+    if (size > 0 && data) {
+        if (fwrite(data, 1, size, file) != size || fflush(file) != 0) {
+            error = errno ? errno : EIO;
+        } else if (sync_file(file, 0) != 0) {
+            error = errno;
+        }
     }
     if (fclose(file) != 0 && !error) {
         error = errno;
