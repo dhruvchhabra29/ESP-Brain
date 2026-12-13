@@ -14,6 +14,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(_WIN32)
+#define ESPBIN_MKDIR(p) _mkdir(p)
+#include <io.h>
+#else
+#define ESPBIN_MKDIR(p) mkdir(p, 0700)
+#endif
+
 static const char id[] = "00112233445566778899aabbccddeeff";
 static const char partial_id[] = "11111111111111111111111111111111";
 static const char note[] = "abc";
@@ -76,7 +83,7 @@ static void test_interrupted_saves(const char *mount)
     static const char after_commit[] = "44444444444444444444444444444444";
     char staging[192], marker[192];
     snprintf(staging, sizeof(staging), "%s/faults", mount);
-    assert(mkdir(staging, 0700) == 0);
+    assert(ESPBIN_MKDIR(staging) == 0);
     assert(store_open(&store, staging) == 0);
 
     snprintf(marker, sizeof(marker), "%s/%s.pending/manifest.json", store.records, during_stage);
@@ -915,7 +922,7 @@ int main(int argc, char **argv)
     snprintf(pending, sizeof(pending), "%s/%s.pending", store.records, id);
     snprintf(partial, sizeof(partial), "%s/%s.pending", store.records, partial_id);
     assert(rename(committed, pending) == 0);
-    assert(mkdir(partial, 0700) == 0);
+    assert(ESPBIN_MKDIR(partial) == 0);
     snprintf(path, sizeof(path), "%s/note.md", partial);
     create_file(path, "partial bytes");
     assert(store_read(&store, id, &record, collect, &output) == ENOENT);
@@ -962,16 +969,16 @@ int main(int argc, char **argv)
     test_index_failure_during_save(argv[1]);
     char vault_mount[192];
     snprintf(vault_mount, sizeof(vault_mount), "%s/vault", argv[1]);
-    assert(mkdir(vault_mount, 0700) == 0);
+    assert(ESPBIN_MKDIR(vault_mount) == 0);
     test_vault(vault_mount);
     test_keeper(vault_mount);
     char health_mount[192];
     snprintf(health_mount, sizeof(health_mount), "%s/health", argv[1]);
-    assert(mkdir(health_mount, 0700) == 0);
+    assert(ESPBIN_MKDIR(health_mount) == 0);
     test_health_cache(health_mount);
     char paged_mount[192];
     snprintf(paged_mount, sizeof(paged_mount), "%s/paged", argv[1]);
-    assert(mkdir(paged_mount, 0700) == 0);
+    assert(ESPBIN_MKDIR(paged_mount) == 0);
     test_context_pagination(paged_mount);
     test_guard();
     puts("record_store: journal, vault, guard, context, checkpoints, keeper, health, cache, and vector tests passed");
