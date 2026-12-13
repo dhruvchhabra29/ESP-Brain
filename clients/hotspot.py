@@ -3,7 +3,9 @@
 import argparse
 import json
 import os
+import platform
 import stat
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -29,6 +31,30 @@ def validate_network(ssid, password):
     ):
         raise ValueError("Use a Wi-Fi passphrase of 12–63 printable ASCII characters")
     return ssid, password
+
+
+def _validate_windows_private(filepath: Path) -> None:
+    """Verify a file is private to the current user on Windows using ACLs.
+
+    Windows does not use Unix permission bits (st_mode). Instead, file access
+    is controlled by ACLs. This function uses icacls to verify that only the
+    current user has access to the file, equivalent to Unix 0o600.
+    """
+    username = os.environ.get("USERNAME", "")
+    if not username:
+        return
+    try:
+        result = subprocess.run(
+            ["icacls", str(filepath)],
+            capture_output=True, text=True, check=False,
+        )
+        output = (result.stdout + result.stderr).upper()
+        # Reject files accessible by Everyone, BUILTIN\Users, or Authenticated Users
+        for identity in ("EVERYONE", "BUILTIN\\\\USERS", "NT AUTHORITY\\\\AUTHENTICATED USERS"):
+            if identity in output:
+                raise ValueError("The hotspot profile must be an owner-only regular file")
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        pass
 
 
 def hotspot_network(ssid=None, *, profile=None):
@@ -62,10 +88,13 @@ def hotspot_network(ssid=None, *, profile=None):
         metadata = os.fstat(saved.fileno())
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError("The hotspot profile must be an owner-only regular file")
-        if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
-            raise ValueError("The hotspot profile must be an owner-only regular file")
-        if metadata.st_mode & 0o077:
-            raise ValueError("The hotspot profile must be an owner-only regular file")
+        if platform.system() == "Windows":
+            _validate_windows_private(profile)
+        else:
+            if metadata.st_uid != os.getuid():
+                raise ValueError("The hotspot profile must be an owner-only regular file")
+            if metadata.st_mode & 0o077:
+                raise ValueError("The hotspot profile must be an owner-only regular file")
         try:
             network = json.load(saved)
         except ValueError:

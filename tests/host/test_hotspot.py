@@ -1,7 +1,10 @@
 """Exercise private Wi-Fi profile creation and reuse."""
 
 import getpass
+import os
+import platform
 import stat
+import subprocess
 import tempfile
 import unittest
 import warnings
@@ -9,6 +12,21 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from clients import hotspot
+
+
+def _set_windows_private(filepath: Path) -> None:
+    """Restrict file access to the current user only on Windows."""
+    if platform.system() != "Windows":
+        return
+    username = os.environ.get("USERNAME", "")
+    if not username:
+        return
+    subprocess.run(["icacls", str(filepath), "/inheritance:r"], capture_output=True, check=False)
+    if username:
+        subprocess.run(
+            ["icacls", str(filepath), "/grant", f"{username}:F"],
+            capture_output=True, check=False,
+        )
 
 
 class HotspotProfileTest(unittest.TestCase):
@@ -21,17 +39,25 @@ class HotspotProfileTest(unittest.TestCase):
         with patch.object(getpass, "getpass", return_value="test passphrase") as prompt:
             expected = ("Existing ESP Brain", "test passphrase")
             self.assertEqual(hotspot.hotspot_network(expected[0], profile=self.profile), expected)
+            _set_windows_private(self.profile)
             self.assertEqual(hotspot.hotspot_network(profile=self.profile), expected)
             with self.assertRaisesRegex(ValueError, "differs"):
                 hotspot.hotspot_network("Different network", profile=self.profile)
             prompt.assert_called_once()
-        self.assertEqual(stat.S_IMODE(self.profile.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(self.profile.parent.stat().st_mode), 0o700)
+        if platform.system() != "Windows":
+            self.assertEqual(stat.S_IMODE(self.profile.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(self.profile.parent.stat().st_mode), 0o700)
 
     def test_rejects_insecure_profile_permissions(self):
         with patch.object(getpass, "getpass", return_value="test passphrase") as prompt:
             self.assertEqual(hotspot.hotspot_network(profile=self.profile)[0], "ESP Brain")
-            self.profile.chmod(0o644)
+            if platform.system() == "Windows":
+                subprocess.run(
+                    ["icacls", str(self.profile), "/grant", "Everyone:R"],
+                    capture_output=True, check=False,
+                )
+            else:
+                self.profile.chmod(0o644)
             with self.assertRaisesRegex(ValueError, "owner-only"):
                 hotspot.hotspot_network(profile=self.profile)
             prompt.assert_called_once()

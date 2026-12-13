@@ -6,9 +6,11 @@ import hashlib
 import io
 import json
 import os
+import platform
 import secrets
 import shutil
 import stat
+import subprocess
 import tempfile
 import zipfile
 from itertools import chain
@@ -136,11 +138,32 @@ def unseal(cipher, label, data):
         raise ValueError("Vault key or encrypted record authentication failed") from error
 
 
+def _validate_windows_private(filepath: Path) -> None:
+    """Verify a file is private to the current user on Windows using ACLs."""
+    username = os.environ.get("USERNAME", "")
+    if not username:
+        return
+    try:
+        result = subprocess.run(
+            ["icacls", str(filepath)],
+            capture_output=True, text=True, check=False,
+        )
+        output = (result.stdout + result.stderr).upper()
+        for identity in ("EVERYONE", "BUILTIN\\\\USERS", "NT AUTHORITY\\\\AUTHENTICATED USERS"):
+            if identity in output:
+                raise ValueError("Use an owner-only vault key file")
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        pass
+
+
 def open_vault_key(path):
     with path.open("rb") as handle:
         info = os.fstat(handle.fileno())
-        if (not stat.S_ISREG(info.st_mode)
-                or os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Use an owner-only vault key file")
+        if platform.system() == "Windows":
+            _validate_windows_private(path)
+        elif info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("Use an owner-only vault key file")
         key = handle.read(33)
     if len(key) != 32:

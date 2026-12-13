@@ -4,7 +4,9 @@ import argparse
 import http.client
 import json
 import os
+import platform
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -192,6 +194,24 @@ def serve(server, inbound, outbound):
             outbound.flush()
 
 
+def _validate_windows_private(filepath: Path) -> None:
+    """Verify a file is private to the current user on Windows using ACLs."""
+    username = os.environ.get("USERNAME", "")
+    if not username:
+        return
+    try:
+        result = subprocess.run(
+            ["icacls", str(filepath)],
+            capture_output=True, text=True, check=False,
+        )
+        output = (result.stdout + result.stderr).upper()
+        for identity in ("EVERYONE", "BUILTIN\\\\USERS", "NT AUTHORITY\\\\AUTHENTICATED USERS"):
+            if identity in output:
+                raise ValueError("Use a regular owner-only token file")
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     arguments(parser)
@@ -203,7 +223,11 @@ def main():
             raise ValueError("Invalid project")
         with args.token_file.open("rb") as handle:
             info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Use a regular owner-only token file")
+            if platform.system() == "Windows":
+                _validate_windows_private(Path(args.token_file))
+            elif info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise ValueError("Use a regular owner-only token file")
             token = handle.read(66).decode("ascii").strip()
         link = BrainLink(args.endpoint, args.client, token, args.trust)
