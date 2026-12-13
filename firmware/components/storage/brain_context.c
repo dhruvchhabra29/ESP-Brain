@@ -20,7 +20,10 @@
 #define TRIGRAM_BINS 128
 #define HYBRID_TERMS 4
 // Keep broad scans bounded to the measured storage-worker latency budget.
-#define CONTEXT_SCAN_PAGES 4
+// Keyword uses search index (hit_limit=6). Hybrid/vector use list scan.
+// Hybrid: 3 pages (96 entries) for deadline margin; vector: 4 pages (128) for recall.
+#define CONTEXT_SCAN_PAGES_HYBRID 3
+#define CONTEXT_SCAN_PAGES_VECTOR 4
 
 typedef struct {
     char id[STORE_ID_LENGTH + 1];
@@ -432,11 +435,15 @@ static int scan_collection(scan_t *scan)
     }
     unsigned offset = 0;
     int more = 1;
-    if (scan->effective_rank_mode != CONTEXT_RANK_KEYWORD) {
-        return store_list_ids(scan->collection, 0, CONTEXT_SCAN_PAGES * STORE_SEARCH_SCAN,
+    if (scan->effective_rank_mode == CONTEXT_RANK_HYBRID_TRIGRAM) {
+        return store_list_ids(scan->collection, 0, CONTEXT_SCAN_PAGES_HYBRID * STORE_SEARCH_SCAN,
                               context_candidate, scan_guard, scan, &offset, &more);
     }
-    for (unsigned page = 0; page < CONTEXT_SCAN_PAGES && more; ++page) {
+    if (scan->effective_rank_mode == CONTEXT_RANK_HYBRID_VECTOR) {
+        return store_list_ids(scan->collection, 0, CONTEXT_SCAN_PAGES_VECTOR * STORE_SEARCH_SCAN,
+                              context_candidate, scan_guard, scan, &offset, &more);
+    }
+    for (unsigned page = 0; page < CONTEXT_SCAN_PAGES_HYBRID && more; ++page) {
         unsigned next;
         int error = store_find_visible_page(scan->collection, scan->query->keyword, offset,
                                             eligible, collect_candidate, scan_guard, scan, &next, &more);
@@ -542,7 +549,7 @@ static int scan_wiki(scan_t *scan, record_store_t *wiki)
     if (scan->query->source_id) {
         unsigned offset;
         int more;
-        error = store_list_ids(wiki, 0, CONTEXT_SCAN_PAGES * STORE_SEARCH_SCAN,
+        error = store_list_ids(wiki, 0, CONTEXT_SCAN_PAGES_HYBRID * STORE_SEARCH_SCAN,
                                context_candidate, scan_guard, scan, &offset, &more);
     } else {
         error = scan_collection(scan);

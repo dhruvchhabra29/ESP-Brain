@@ -16,12 +16,70 @@ except ImportError:
 
 VERSION = "2025-11-25"
 LINE_LIMIT = 16384
+CHECKPOINT_SCHEMA_REQUIRED = [
+    "schema_version", "project_id", "agent_id", "session_id", "timestamp",
+    "objective",
+]
+IDENTIFIER_RE = IDENTIFIER
+
+
+def validate_checkpoint(checkpoint):
+    """Validate a context checkpoint against CHECKPOINT_PROTOCOL.md schema.
+    Returns (ok, error_message). Never includes credentials in the checkpoint.
+    """
+    if not isinstance(checkpoint, str):
+        return False, "checkpoint must be a JSON string"
+    try:
+        data = json.loads(checkpoint)
+    except (ValueError, json.JSONDecodeError):
+        return False, "checkpoint is not valid JSON"
+    if not isinstance(data, dict):
+        return False, "checkpoint must be a JSON object"
+    for field in CHECKPOINT_SCHEMA_REQUIRED:
+        if field not in data:
+            return False, f"missing required field: {field}"
+    if data.get("schema_version") != 1:
+        return False, "schema_version must be 1"
+    if not isinstance(data.get("project_id"), str) or not IDENTIFIER_RE.fullmatch(data["project_id"]):
+        return False, "invalid project_id"
+    if not isinstance(data.get("agent_id"), str) or not IDENTIFIER_RE.fullmatch(data["agent_id"]):
+        return False, "invalid agent_id"
+    if not isinstance(data.get("session_id"), str):
+        return False, "invalid session_id"
+    if not isinstance(data.get("timestamp"), str):
+        return False, "invalid timestamp"
+    # Size limit: 16384 bytes
+    if len(checkpoint.encode("utf-8")) > 16384:
+        return False, "checkpoint exceeds 16384 byte limit"
+    # Never include credentials
+    sensitive = ["password", "secret", "token", "api_key", "credential"]
+    lower = checkpoint.lower()
+    for word in sensitive:
+        if word in lower:
+            return False, f"checkpoint must not contain credentials: {word}"
+    return True, None
+
+
+def validate_contribute(args):
+    """Validate contribute action arguments."""
+    if not isinstance(args.get("topic"), str) or not IDENTIFIER_RE.fullmatch(args["topic"]):
+        return False, "invalid topic"
+    if not isinstance(args.get("source_id"), str):
+        return False, "invalid source_id"
+    if not isinstance(args.get("title"), str):
+        return False, "invalid title"
+    if not isinstance(args.get("body"), str):
+        return False, "invalid body"
+    if len(args["body"].encode("utf-8")) > 8192:
+        return False, "body exceeds 8192 byte limit"
+    return True, None
+
+
 TOOLS = {
     "brain_context": ("context", "Compile evidence-linked project context", {
         "topic": {"type": "string"}, "keyword": {"type": "string"},
         "budget": {"type": "integer", "minimum": 256, "maximum": 4096},
-        "history": {"type": "boolean"},
-        "hybrid": {"type": "boolean"},
+        "history": {"type": "boolean"}, "hybrid": {"type": "boolean"},
     }),
     "brain_search": ("search", "Find authorized inbox or wiki records", {
         "topic": {"type": "string"}, "keyword": {"type": "string"},
@@ -29,6 +87,14 @@ TOOLS = {
     }),
     "brain_restore": ("restore", "Restore a saved project checkpoint", {
         "topic": {"type": "string"}, "id": {"type": "string"},
+    }),
+    "brain_save": ("checkpoint", "Save a context checkpoint to durable storage", {
+        "topic": {"type": "string"}, "checkpoint": {"type": "string"},
+    }),
+    "brain_contribute": ("contribute", "Submit a source report with durable receipt", {
+        "topic": {"type": "string"}, "source_id": {"type": "string"},
+        "title": {"type": "string"}, "body": {"type": "string"},
+        "created_at": {"type": "string"}, "evidence_date": {"type": "string"},
     }),
 }
 
@@ -65,12 +131,21 @@ class Server:
         elif not self.ready:
             return self.error(identifier, -32002, "Server is initializing")
         elif method == "tools/list":
-            result = {"tools": [
-                {"name": name, "description": description, "annotations": {"readOnlyHint": True},
-                 "inputSchema": {"type": "object", "properties": fields, "additionalProperties": False,
-                                 **({"required": ["topic"]} if action == "restore" else {})}}
-                for name, (action, description, fields) in TOOLS.items()
-            ]}
+            tools = []
+            for name, (action, description, fields) in TOOLS.items():
+                required = ["topic"] if action in ("restore", "checkpoint", "contribute") else []
+                tools.append({
+                    "name": name,
+                    "description": description,
+                    "annotations": {"readOnlyHint": action in ("context", "search", "restore")},
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": fields,
+                        "additionalProperties": False,
+                        **({"required": required} if required else {}),
+                    },
+                })
+            result = {"tools": tools}
         elif method == "tools/call":
             name, arguments = params.get("name"), params.get("arguments", {})
             if not isinstance(name, str) or name not in TOOLS or not isinstance(arguments, dict):
@@ -82,6 +157,14 @@ class Server:
                 isinstance(arguments.get("topic"), str) and IDENTIFIER.fullmatch(arguments["topic"])
             ):
                 return self.error(identifier, -32602, "A project topic is required")
+            if action == "checkpoint":
+                ok, error = validate_checkpoint(arguments.get("checkpoint", ""))
+                if not ok:
+                    return self.error(identifier, -32602, error)
+            if action == "contribute":
+                ok, error = validate_contribute(arguments)
+                if not ok:
+                    return self.error(identifier, -32602, error)
             try:
                 content = self.link.request(action, project=self.project, **arguments).decode("utf-8")
                 result = {"content": [{"type": "text", "text": content}], "isError": False}

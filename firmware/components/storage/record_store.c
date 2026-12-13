@@ -868,6 +868,28 @@ static int matches(const store_record_t *expected, const store_record_t *actual)
            strcmp(expected->provenance_sha256, actual->provenance_sha256) == 0;
 }
 
+/* Create directory and all parent directories (like mkdir -p).
+   Returns 0 on success, errno on failure. */
+static int mkdir_p(const char *path)
+{
+    char tmp[PATH_LIMIT];
+    strncpy(tmp, path, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = 0;
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = 0;
+            if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
+                return errno;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
+        return errno;
+    }
+    return 0;
+}
+
 int store_save_bundle(record_store_t *store, const char *id, const store_payload_t *payload,
                       store_space_t space, store_guard_t guard, void *context,
                       store_record_t *record, int *replayed)
@@ -940,7 +962,7 @@ int store_save_bundle(record_store_t *store, const char *id, const store_payload
         char directory[PATH_LIMIT], path[PATH_LIMIT + 20], manifest[MANIFEST_LIMIT];
         record_path(store, id, 1, directory);
         started = io_now();
-        int created = mkdir(directory, 0700);
+        int created = mkdir_p(directory);
         record_io_stats.create_us += io_now() - started;
         if (created != 0) {
             return errno;
@@ -1391,6 +1413,160 @@ int store_search_rebuild_restart(record_store_t *store, store_search_rebuild_t *
     store_search_rebuild_close(job);
     if (!error && unlink(path) && errno != ENOENT) {
         error = errno;
+    }
+    return error;
+}
+
+static int recovery_path(const record_store_t *store, const char *suffix, char path[PATH_LIMIT])
+{
+    int length = snprintf(path, PATH_LIMIT, "%s.recovery-v1.%s", store->records, suffix);
+    return length < 0 || length >= PATH_LIMIT ? ENAMETOOLONG : 0;
+}
+
+void store_recovery_close(store_recovery_t *job)
+{
+    if (job->directory) {
+        closedir(job->directory);
+    }
+    memset(job, 0, sizeof(*job));
+}
+
+int store_recovery_restart(record_store_t *store, store_recovery_t *job)
+{
+    char path[PATH_LIMIT];
+    int error = recovery_path(store, "cursor", path);
+    store_recovery_close(job);
+    if (!error && unlink(path) && errno != ENOENT) {
+        error = errno;
+    }
+    return error;
+}
+
+static int recovery_checkpoint(const char *path, const store_recovery_t *job)
+{
+    unsigned char data[24] = {'E', 'B', 'R', 3};
+    search_put32(data + 4, job->offset);
+    search_put32(data + 8, job->scanned);
+    search_put32(data + 12, job->recovered);
+    search_put32(data + 16, job->retained);
+    search_put32(data + 20, search_crc32(data, 20));
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        return errno;
+    }
+    int error = 0;
+    if (fwrite(data, 1, sizeof(data), file) != sizeof(data) || fflush(file) || fsync(fileno(file))) {
+        error = errno ? errno : EIO;
+    }
+    if (fclose(file) && !error) {
+        error = errno;
+    }
+    return error;
+}
+
+static int recovery_open(record_store_t *store, store_recovery_t *job, const char *cursor)
+{
+    unsigned char data[24];
+    FILE *file = fopen(cursor, "rb");
+    if (file) {
+        if (fread(data, 1, sizeof(data), file) == sizeof(data) &&
+            !memcmp(data, "EBR\3", 4) && search_get32(data + 20) == search_crc32(data, 20)) {
+            job->offset = search_get32(data + 4);
+            job->scanned = search_get32(data + 8);
+            job->recovered = search_get32(data + 12);
+            job->retained = search_get32(data + 16);
+        }
+        fclose(file);
+    } else if (errno != ENOENT) {
+        return errno;
+    }
+    job->directory = opendir(store->records);
+    return job->directory ? 0 : errno;
+}
+
+int store_recovery_step(record_store_t *store, store_recovery_t *job,
+                        store_guard_t guard, void *context)
+{
+#ifdef ESP_PLATFORM
+    if (store->vault_key) {
+        return ENOTSUP;
+    }
+#endif
+    if (job->complete) {
+        return 0;
+    }
+    char cursor[PATH_LIMIT];
+    int error = recovery_path(store, "cursor", cursor);
+    if (error || (error = check_guard(guard, context))) {
+        return error;
+    }
+    if (!job->directory && (error = recovery_open(store, job, cursor))) {
+        return error;
+    }
+
+    for (unsigned i = 0; i < RECOVERY_BATCH; ++i) {
+        if ((error = check_guard(guard, context))) {
+            break;
+        }
+        errno = 0;
+        struct dirent *entry = readdir(job->directory);
+        if (!entry) {
+            error = errno;
+            if (!error && job->scanned != job->offset) {
+                return store_recovery_restart(store, job);
+            }
+            closedir(job->directory);
+            job->directory = NULL;
+            if (!error) {
+                error = recovery_checkpoint(cursor, job);
+                if (!error) {
+                    job->complete = 1;
+                    return 0;
+                }
+            }
+            break;
+        }
+        job->walked_prefix = (job->walked_prefix * UINT32_C(16777619)) ^
+                             search_hash((const unsigned char *)entry->d_name, strlen(entry->d_name));
+        if (job->scanned < job->offset) {
+            ++job->scanned;
+            if (job->scanned == job->offset) {
+                return job->walked_prefix == job->prefix ? 0 :
+                       store_recovery_restart(store, job);
+            }
+            continue;
+        }
+        char id[STORE_ID_LENGTH + 1];
+        if (entry_id(entry->d_name, ".pending", id)) {
+            store_record_t record;
+            int pending_error = verify(store, id, 1, &record);
+            if (pending_error == EILSEQ) {
+                ++job->retained;
+            } else if (!pending_error) {
+                pending_error = finish_pending(store, id, guard, context, &record);
+            }
+            if (pending_error == EEXIST) {
+                ++job->retained;
+            } else if (pending_error) {
+                error = pending_error;
+                break;
+            } else {
+                ++job->recovered;
+                rewinddir(job->directory);
+            }
+            if (error) {
+                break;
+            }
+        }
+        ++job->scanned;
+        ++job->offset;
+        job->prefix = job->walked_prefix;
+    }
+    if (!error && job->scanned == job->offset) {
+        error = recovery_checkpoint(cursor, job);
+    }
+    if (error) {
+        store_recovery_close(job);
     }
     return error;
 }

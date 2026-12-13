@@ -145,9 +145,29 @@ typedef struct {
     int complete;
 } store_search_rebuild_t;
 
+// Incremental crash recovery state (for .pending file promotion).
+// Mirrors store_search_rebuild_t pattern for resumable operation.
+#define RECOVERY_BATCH 16
+
+typedef struct {
+    void *directory;
+    uint32_t offset;
+    uint32_t scanned;
+    uint32_t prefix;
+    uint32_t walked_prefix;
+    uint32_t recovered;
+    uint32_t retained;
+    int complete;
+} store_recovery_t;
+
 // Close before unmount. Durable progress is retained.
 void store_search_rebuild_close(store_search_rebuild_t *job);
 // Invalidate progress before changing the canonical directory.
 int store_search_rebuild_restart(record_store_t *store, store_search_rebuild_t *job);
 int store_search_rebuild_step(record_store_t *store, store_search_rebuild_t *job,
                               store_guard_t guard, void *context);
+// Incremental recovery API (parallel to search rebuild).
+void store_recovery_close(store_recovery_t *job);
+int store_recovery_restart(record_store_t *store, store_recovery_t *job);
+int store_recovery_step(record_store_t *store, store_recovery_t *job,
+                        store_guard_t guard, void *context);

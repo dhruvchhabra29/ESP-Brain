@@ -39,7 +39,7 @@ class ClientTest(unittest.TestCase):
             root = Path(temp)
             cert, key = root / "fixture.pem", root / "fixture.key"
             subprocess.run([
-                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "openssl", "req", "-x509", "-newkey", "rsa:2048",
                 "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
                 "-out", str(cert), "-keyout", str(key),
             ], check=True, capture_output=True)
@@ -128,7 +128,7 @@ class ClientTest(unittest.TestCase):
                         json.loads(line) for line in outbound.getvalue().splitlines()
                     ]
                     self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
-                    self.assertEqual(len(tools["result"]["tools"]), 3)
+                    self.assertEqual(len(tools["result"]["tools"]), 5)
                     self.assertFalse(output["result"]["isError"])
                     self.assertEqual(denied["error"]["code"], -32602)
                     self.assertFalse(restored["result"]["isError"])

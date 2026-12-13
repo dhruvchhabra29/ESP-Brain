@@ -2,7 +2,26 @@
 
 ESP Brain firmware and host clients are under active development. Review [README.md](README.md), [tests/RELEASE.md](tests/RELEASE.md), and [RELEASE_REPORT.md](RELEASE_REPORT.md) for current status.
 
-**Current Release:** v0.1.0-alpha (Genesis) — Experimental Alpha
+**Current Release:** v1.0.0 — Release Candidate
+
+**Status:** NO-GO for stable publication — all software gates verified, 24-hour stability test pending. Physical encrypted restoration, off-network VPN access, and power measurements remain unverified.
+
+## Unified installation: `esp-brain setup` (conceptual workflow)
+
+The `esp-brain setup` command provides a single installation workflow:
+
+1. **Device endpoint configuration** — Set the ESP32-S3 hotspot endpoint (default `https://192.168.4.1`) and serial port for UART access
+2. **HTTPS certificate verification** — Provision the device certificate or issuing CA as `--trust`
+3. **Scoped client provisioning** — Register each agent with per-project permissions (READ, CONTRIBUTE, MAINTAIN, ADMIN) via `client-grant`
+4. **Project selection** — Choose the active project for each client session
+5. **Agent detection** — Detect installed AI assistants (Codex, Hermes, Claude Code) and their supported hooks
+6. **Agent configuration** — Register MCP stdio server or SDK client for each detected agent
+7. **Automatic checkpoint preferences** — Configure session-startup restore, periodic checkpointing (~15 min), pre-compaction save, pre-termination save
+8. **Connection testing** — Verify device reachability, credential validation, and read/write access
+9. **Safe configuration backups** — Back up client configurations and tokens before modification
+10. **Uninstallation** — Remove client registrations, revoke credentials, restore prior agent configurations
+
+Configuration files are never overwritten without owner approval. No API keys, passwords, or authentication tokens are saved by ESP Brain.
 
 The standalone `brain_agent_memory.py` helper does not yet restore persisted ESP memory.
 

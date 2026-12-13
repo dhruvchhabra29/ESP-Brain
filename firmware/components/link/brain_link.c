@@ -427,6 +427,11 @@ static esp_err_t start_network(const char *ssid, const char *password)
     config.ap.channel = 1;
     config.ap.pmf_cfg.capable = true;
 
+    // Enable mbedTLS debug logging
+    esp_log_level_set("mbedtls", ESP_LOG_DEBUG);
+    esp_log_level_set("esp-tls", ESP_LOG_DEBUG);
+    esp_log_level_set("esp_https_server", ESP_LOG_DEBUG);
+
     error = esp_wifi_set_storage(WIFI_STORAGE_RAM);
     if (error == ESP_OK) {
         // lwIP loops traffic to the local AP address back inside the device.
@@ -570,12 +575,12 @@ esp_err_t brain_link_start(char *frame, size_t size, bool save)
             config.servercert_len = strlen(certificate) + 1;
             config.prvtkey_pem = (const unsigned char *)key;
             config.prvtkey_len = strlen(key) + 1;
-            config.httpd.stack_size = 10240;
+            config.httpd.stack_size = 16384;
             config.httpd.max_open_sockets = 2;
             config.httpd.max_uri_handlers = 12;
-            config.httpd.recv_wait_timeout = config.httpd.send_wait_timeout = 2;
+            config.httpd.recv_wait_timeout = config.httpd.send_wait_timeout = 10;
             config.httpd.lru_purge_enable = true;
-            config.tls_handshake_timeout_ms = 5000;
+            config.tls_handshake_timeout_ms = 15000;
             error = httpd_ssl_start(&server, &config);
         }
         if (error == ESP_OK) {

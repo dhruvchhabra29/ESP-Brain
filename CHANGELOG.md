@@ -5,6 +5,25 @@ All notable changes to ESP Brain will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0] — 2026-12-11 — Release Candidate
+
+### Added
+- **Universal AI Memory architecture** — Provider-independent memory appliance: connected AI assistant provides reasoning/summarization; ESP Brain provides persistent storage, retrieval, authorization, provenance, versioning and recovery
+- **Cross-session continuity** — Physical demonstration: Session A saves checkpoint → Session B independently authenticates → retrieves context → continues task → saves updated checkpoint
+- **Provider independence verified** — NIM phase=0 (0 attempts/requests), no background transmit, all memory ops work without inference credentials
+- **Physical stability testing** — Bounded run 3/3 cycles all OK; full 24-hour test in progress
+- **Security audit complete** — ERR 400/401/403/429 error propagation; TLSv1.2 minimum; AES-GCM + Scrypt backup; project isolation; client revocation; input validation; no secret exposure
+
+### Changed
+- Release version updated from v0.1.0-alpha to v1.0.0 release candidate
+- Genesis tag `v0.1.0-alpha` preserved untouched
+
+### Not Verified (Blockers)
+- Physical encrypted restoration — no second USB drive available
+- Off-network VPN access — no gateway; WireGuard stub only
+- Power consumption measurements — no measurement equipment
+- Full 24-hour stability test — bounded run passed, full run pending
+
 ## [v0.1.0-alpha] — 2026-12-10 — Genesis
 
 ### Added

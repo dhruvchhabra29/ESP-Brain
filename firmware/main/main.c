@@ -168,7 +168,7 @@ static esp_err_t upload_report(char *line)
     const char *size_text = strtok_r(NULL, " ", &cursor);
     if (!valid || !number(size_text, STORE_NOTE_LIMIT, &size) || size == 0 ||
         (wiki && cursor && *cursor) ||
-        (!wiki && (!cursor || !*cursor || !copy_field(frame->title, sizeof(frame->title), cursor, NULL)))) {
+        (!wiki && cursor && *cursor && !copy_field(frame->title, sizeof(frame->title), cursor, NULL))) {
         usb_storage_cancel_upload();
         return ESP_ERR_INVALID_ARG;
     }
@@ -378,8 +378,9 @@ static esp_err_t submit_client(char *line)
         const char *role = strtok_r(NULL, " ", &cursor);
         const char *digest = strtok_r(NULL, " ", &cursor);
         client.permissions = guard_role(role);
-        if (!copy_slug(client.project, project, NULL) || !client.permissions ||
-            !guard_valid_hex(digest) || strtok_r(NULL, " ", &cursor)) {
+        if (!copy_slug(client.project, project, NULL) ||
+            !client.permissions || !guard_valid_hex(digest) ||
+            strtok_r(NULL, " ", &cursor)) {
             return ESP_ERR_INVALID_ARG;
         }
         strcpy(client.digest, digest);

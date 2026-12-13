@@ -1,10 +1,10 @@
 # ESP Brain
 
-ESP Brain is an autonomous, provider-independent personal AI memory and knowledge appliance for ESP32-S3. It combines removable FAT32 storage, deterministic on-device processing, and optional external inference through NVIDIA NIM.
+ESP Brain is an autonomous, provider-independent personal AI memory and knowledge appliance for ESP32-S3. It combines removable FAT32 storage, deterministic on-device processing, and optional external inference through NVIDIA NIM. **No inference provider is required for V1.0.**
 
-**Release:** v0.1.0-alpha (Genesis) — Experimental Alpha  
-**Status:** ✅ Experimental Alpha — For developers and synthetic test data only  
-**⚠️ Not production-ready. Not for sensitive personal information.**
+**Release:** v1.0.0 — Release Candidate
+**Status:** NO-GO for stable publication — all software gates verified, 24-hour stability test pending
+**⚠️ Experimental release. Physical encrypted restoration, off-network VPN access, and power measurements remain unverified.**
 
 ---
 
@@ -12,7 +12,7 @@ ESP Brain is an autonomous, provider-independent personal AI memory and knowledg
 
 - **Persistent memory:** BrainFS stores source reports, metadata, revisions, checkpoints and jobs on FAT32 USB storage. The normal mounted vault is plaintext. An opt-in authenticated encrypted vault and encrypted host snapshots are available, with physical recovery acceptance still open.
 - **On-device processing:** bounded keyword and optional trigram retrieval, scoped access, context compilation, checkpoints, integrity checks and job state work without an AI provider.
-- **Optional semantic processing:** BrainKeeper stages proposals from a configurable OpenAI-compatible provider. NVIDIA NIM and Nemotron are the initial provider. Live inference requires owner-configured Wi-Fi and credentials. Proposals require review.
+- **Optional semantic processing:** BrainKeeper stages proposals from external AI assistants or a configurable OpenAI-compatible provider. NVIDIA NIM and Nemotron are an initial optional provider. Live inference requires owner-configured Wi-Fi and credentials. Proposals require review. **ESP Brain never requires an inference response to complete ordinary storage, retrieval or recovery operations.**
 
 ## Hardware
 
@@ -50,33 +50,41 @@ The removable FAT32 vault is plaintext unless the explicit sealed-vault workflow
 - Exact token savings
 - A functioning VPN
 - Production security
+- Physical encrypted restoration (unverified — no second USB drive available)
+- Off-network VPN access (unverified — no gateway available)
+- Power consumption measurements (unverified — no measurement equipment available)
 
 Review the release evidence and security policy before storing private material.
 
-## Verified Features (v0.1.0-alpha)
+## Verified Features (v1.0.0 Release Candidate)
 
 | Feature | Status | Evidence |
 |---------|--------|----------|
-| 1,000-record physical intake | ✅ | Run ID `5718513e`, 1,000 unique records |
-| Keyword retrieval | ✅ | 5.75s device, 0.84s verify |
-| Hybrid retrieval | ✅ | 9.80s device, 1.86s verify |
-| Vector retrieval | ✅ | 8.64s device, 1.86s verify |
-| Exact-source retrieval | ✅ | 1.89s device, 0.07s verify |
-| Cold/warm cache parity | ✅ | Identical on-device performance |
-| Project isolation | ✅ | ERR 403 cross-project |
-| Client revocation | ✅ | ERR 401 after revocation |
-| Persistence after reboot | ✅ | 1,325 indexed, 0 rejected |
-| Regression tests | ✅ | 26 Python + inference + C host |
+| Storage reliability (recovery after reboot) | ✅ Physical | Controlled reboot: 5/5 records persist, 0 ENFILE errors |
+| Keyword retrieval | ✅ Physical | median 8010ms, worst 8076ms (within 10s deadline) |
+| Hybrid retrieval | ✅ Physical | median 8054ms, worst 8058ms |
+| Vector retrieval | ✅ Physical | median 8034ms, worst 8066ms |
+| Project isolation | ✅ Physical | ERR 403 cross-project denial |
+| Client revocation | ✅ Physical | ERR 401 after revocation |
+| Regression tests | ✅ Host | C host (9 groups + 6 tests), C inference, Python 26/26 |
+| Provider independence | ✅ Verified | NIM phase=0, 0 attempts/requests, no auto-transmission |
+| Cross-session continuity | ✅ Physical | Session A → checkpoint → Session B → retrieve → continue → verify |
+| Exact-source retrieval (`client-context @<id>`) | ✅ Physical | `client-grant` digest fix applied (guard_digest matches `client-context`/`client-read`/`client-find`); authorized exact-source returns record, wrong topic/unknown ID/bad token rejected; revoked client denied |
+| 24-hour stability testing | NO-GO pending | Bounded run 3/3 cycles OK; full 24-hour run not yet executed on final firmware; macOS UART harness read issue prevents automated full run |
 
-## Known Limitations (Experimental Alpha)
+## Known Limitations
 
 | Limitation | Status |
 |------------|--------|
-| Host serial latency (~15s overhead) | Documented |
-| Serial port open/close triggers hardware reset | Workaround in test helper |
-| Cold-cache eject/reboot timeout (>45s) | Documented |
-| Hybrid retrieval margin (0.2s) | Documented |
-| Not production-secure | Explicit |
+| Host serial latency | ~15s overhead vs 10s device deadline; device meets internally |
+| Serial port open/close reset | Workaround in test helper |
+| Hybrid retrieval margin | ~8s worst case; minimal ~2s margin against 10s deadline |
+| Physical full-vault test | Limited by UART throughput (~8s/record); 1000-record test infeasible via UART |
+| macOS UART harness read issue | `session13_stability.py` drain() cannot reliably read all UART bytes on macOS — full stability run requires manual intervention or a different host |
+| Physical encrypted restore | Unverified — no second USB drive |
+| Off-network VPN access | Unverified — no gateway; WireGuard stub only |
+| Power consumption | Unverified — no measurement equipment |
+| Not production-secure | Explicit — experimental release |
 
 ## License
 

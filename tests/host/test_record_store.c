@@ -638,6 +638,256 @@ static void test_health_cache(const char *mount)
     assert(brain_health_scan(&keeper, 1, 0, "2024-04-30", 60, &health) == 0 && health.broken == 2);
 }
 
+static void test_recovery_step(const char *mount)
+{
+    static const char title[] = "Recovery step";
+    contribution_t report = {
+        .project_id = "recovery-project", .topic = "records",
+        .contributor = "test-client", .source_id = "recovery-01",
+        .title = title, .created_at = "2024-03-01T12:00:00Z",
+        .source = note, .source_size = sizeof(note) - 1,
+    };
+    store_record_t saved = {0};
+    int replayed = 0;
+    assert(store_open_inbox(&store, mount) == 0);
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &saved, &replayed) == 0);
+    assert(!replayed);
+
+    // Simulate an interrupted commit: the record is staged as .pending but never promoted.
+    char committed[192], pending[192];
+    snprintf(committed, sizeof(committed), "%s/%s", store.records, saved.id);
+    snprintf(pending, sizeof(pending), "%s/%s.pending", store.records, saved.id);
+    assert(rename(committed, pending) == 0);
+    assert(store_read(&store, saved.id, &record, collect, NULL) == ENOENT);
+
+    // Incremental recovery: each step is bounded (RECOVERY_BATCH), cursor-checkpointed so a
+    // reboot resumes where it left off instead of rescanning (and timing out) from scratch.
+    store_recovery_t job = {0};
+    int stop = 0;
+    unsigned steps = 0;
+    for (;;) {
+        assert(steps++ < 10000);
+        int error = store_recovery_step(&store, &job, guard, &stop);
+        assert(error == 0);
+        if (job.complete) {
+            break;
+        }
+    }
+    // Record promoted back; readable again with identical content.
+    output_t output = {0};
+    assert(store_read(&store, saved.id, &record, collect, &output) == 0);
+    assert(output.length == sizeof(note) - 1 &&
+           memcmp(output.bytes, note, sizeof(note) - 1) == 0);
+
+    // Idempotent: re-stepping a completed job is a no-op.
+    assert(store_recovery_step(&store, &job, guard, &stop) == 0);
+    assert(job.complete);
+    store_recovery_close(&job);
+    puts("record_store: recovery step test passed");
+}
+
+static int recovery_guard_count;
+static int recovery_counting_guard(void *context)
+{
+    (void)context;
+    recovery_guard_count++;
+    if (recovery_guard_count > 2) {
+        return ENODEV;
+    }
+    return 0;
+}
+
+static void test_recovery_multiple_pending(const char *mount)
+{
+    static const char title[] = "Multi pending";
+    static const char ids[3][STORE_ID_LENGTH + 1] = {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "cccccccccccccccccccccccccccccccc",
+    };
+    store_record_t saved[3] = {{0}};
+    int replayed = 0;
+    assert(store_open_inbox(&store, mount) == 0);
+    for (unsigned i = 0; i < 3; ++i) {
+        contribution_t report = {
+            .project_id = "multi-project", .topic = "records",
+            .contributor = "test-client", .source_id = ids[i],
+            .title = title, .created_at = "2024-03-01T12:00:00Z",
+            .source = note, .source_size = sizeof(note) - 1,
+        };
+        assert(contribution_save(&store, &report, ample_space, NULL, NULL,
+                                 &saved[i], &replayed) == 0);
+        assert(!replayed);
+        char committed[192], pending[192];
+        snprintf(committed, sizeof(committed), "%s/%s", store.records, saved[i].id);
+        snprintf(pending, sizeof(pending), "%s/%s.pending", store.records, saved[i].id);
+        assert(rename(committed, pending) == 0);
+        assert(store_read(&store, saved[i].id, &record, collect, NULL) == ENOENT);
+    }
+
+    // All three .pending records recovered by bounded incremental steps.
+    store_recovery_t job = {0};
+    int stop = 0;
+    unsigned steps = 0;
+    for (;;) {
+        assert(steps++ < 10000);
+        int error = store_recovery_step(&store, &job, guard, &stop);
+        assert(error == 0);
+        if (job.complete) {
+            break;
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        output_t output = {0};
+        assert(store_read(&store, saved[i].id, &record, collect, &output) == 0);
+        assert(output.length == sizeof(note) - 1 &&
+               memcmp(output.bytes, note, sizeof(note) - 1) == 0);
+    }
+    store_recovery_close(&job);
+    puts("record_store: recovery multiple pending test passed");
+}
+
+static void test_recovery_interrupt_and_resume(const char *mount)
+{
+    static const char title[] = "Interrupt resume";
+    contribution_t report = {
+        .project_id = "interrupt-project", .topic = "records",
+        .contributor = "test-client", .source_id = "interrupt-01",
+        .title = title, .created_at = "2024-03-01T12:00:00Z",
+        .source = note, .source_size = sizeof(note) - 1,
+    };
+    store_record_t saved = {0};
+    int replayed = 0;
+    assert(store_open_inbox(&store, mount) == 0);
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL, &saved, &replayed) == 0);
+    assert(!replayed);
+    char committed[192], pending[192];
+    snprintf(committed, sizeof(committed), "%s/%s", store.records, saved.id);
+    snprintf(pending, sizeof(pending), "%s/%s.pending", store.records, saved.id);
+    assert(rename(committed, pending) == 0);
+
+    // First job: interrupted by guard after a few entries, cursor saved on disk.
+    store_recovery_t job1 = {0};
+    recovery_guard_count = 0;
+    int stop = 0;
+    int error = store_recovery_step(&store, &job1, recovery_counting_guard, &stop);
+    assert(error == ENODEV); // interrupted by guard
+    assert(!job1.complete);
+    store_recovery_close(&job1);
+
+    // Simulate reboot: new job reads the persisted cursor and resumes.
+    store_recovery_t job2 = {0};
+    unsigned steps = 0;
+    for (;;) {
+        assert(steps++ < 10000);
+        error = store_recovery_step(&store, &job2, guard, &stop);
+        assert(error == 0);
+        if (job2.complete) {
+            break;
+        }
+    }
+    output_t output = {0};
+    assert(store_read(&store, saved.id, &record, collect, &output) == 0);
+    assert(output.length == sizeof(note) - 1 &&
+           memcmp(output.bytes, note, sizeof(note) - 1) == 0);
+    store_recovery_close(&job2);
+    puts("record_store: recovery interrupt and resume test passed");
+}
+
+static void test_recovery_no_pending(const char *mount)
+{
+    assert(store_open_inbox(&store, mount) == 0);
+    // No .pending records: recovery completes within bounded steps.
+    store_recovery_t job = {0};
+    int stop = 0;
+    unsigned steps = 0;
+    for (;;) {
+        assert(steps++ < 10000);
+        int error = store_recovery_step(&store, &job, guard, &stop);
+        assert(error == 0);
+        if (job.complete) {
+            break;
+        }
+    }
+    store_recovery_close(&job);
+    puts("record_store: recovery no pending test passed");
+}
+
+static void test_index_failure_during_save(const char *mount)
+{
+    static const char title[] = "Index failure during save";
+    contribution_t report = {
+        .project_id = "index-test", .topic = "records",
+        .contributor = "test-client", .source_id = "index-01",
+        .title = title, .created_at = "2024-03-01T12:00:00Z",
+        .source = note, .source_size = sizeof(note) - 1,
+    };
+    store_record_t saved1, saved2;
+    int replayed = 0;
+
+    assert(store_open_inbox(&store, mount) == 0);
+
+    // Save first record successfully (index entry added).
+    assert(contribution_save(&store, &report, ample_space, NULL, NULL,
+                             &saved1, &replayed) == 0);
+    assert(!replayed);
+
+    // Corrupt the index file (simulating a torn write or crash).
+    char index_path[256];
+    assert(snprintf(index_path, sizeof(index_path), "%s/.search-v1.idx",
+                    store.records) > 0);
+    FILE *index = fopen(index_path, "wb");
+    assert(index);
+    assert(fwrite("torn", 1, 4, index) == 4 && fclose(index) == 0);
+
+    // Save second record: store_save_bundle succeeds (data persisted),
+    // but store_search_index_add fails due to corrupted index.
+    // contribution_save returns the index error even though data is safe.
+    report.source_id = "index-02";
+    int result = contribution_save(&store, &report, ample_space, NULL, NULL,
+                                   &saved2, &replayed);
+    assert(result != 0); // index update reported as failure
+    assert(!replayed);   // not a replay - new record
+
+    // Verify the second record IS still persisted despite index failure.
+    output_t output = {0};
+    assert(store_read(&store, saved2.id, &record, collect, &output) == 0);
+    assert(output.length == sizeof(note) - 1 &&
+           memcmp(output.bytes, note, sizeof(note) - 1) == 0);
+
+    // First record is also still readable.
+    output.length = 0;
+    assert(store_read(&store, saved1.id, &record, collect, &output) == 0);
+    assert(output.length == sizeof(note) - 1);
+
+    // Rebuild the index after corruption.
+    store_search_rebuild_t job = {0};
+    assert(store_search_rebuild_restart(&store, &job) == 0);
+    unsigned steps = 0;
+    for (;;) {
+        assert(steps++ < 10000);
+        assert(store_search_rebuild_step(&store, &job, NULL, NULL) == 0);
+        if (job.complete) {
+            break;
+        }
+    }
+    assert(job.complete);
+    assert(job.indexed >= 1);
+    store_search_rebuild_close(&job);
+
+    // Verify both records are individually readable (data not lost).
+    output.length = 0;
+    assert(store_read(&store, saved1.id, &record, collect, &output) == 0);
+    assert(output.length == sizeof(note) - 1 &&
+           memcmp(output.bytes, note, sizeof(note) - 1) == 0);
+    output.length = 0;
+    assert(store_read(&store, saved2.id, &record, collect, &output) == 0);
+    assert(output.length == sizeof(note) - 1 &&
+           memcmp(output.bytes, note, sizeof(note) - 1) == 0);
+
+    puts("record_store: index failure during save test passed");
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -705,6 +955,11 @@ int main(int argc, char **argv)
     assert(store_save(&store, id, note, 3, space, NULL, &free_bytes, &record, &replayed) == EILSEQ);
     test_interrupted_saves(argv[1]);
     test_inbox(argv[1]);
+    test_recovery_step(argv[1]);
+    test_recovery_multiple_pending(argv[1]);
+    test_recovery_interrupt_and_resume(argv[1]);
+    test_recovery_no_pending(argv[1]);
+    test_index_failure_during_save(argv[1]);
     char vault_mount[192];
     snprintf(vault_mount, sizeof(vault_mount), "%s/vault", argv[1]);
     assert(mkdir(vault_mount, 0700) == 0);

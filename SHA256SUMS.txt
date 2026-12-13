@@ -1,0 +1,3 @@
+cdcd69b3e372c239c0e17c7970bc2953f9001b89f91886dff46ab39dc59833fa  bootloader.bin
+36fbc1880aad4586b2b718476fe6fbcba0a6c8fa255588f365bbf0e9970aca44  partition-table.bin
+9bc51efaf1716324aa635f04b13309b8ff44cbca10d904433557d3af19fea7db  esp_brain.bin

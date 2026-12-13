@@ -30,11 +30,17 @@
 #include "vault.h"
 
 #define MOUNT_PATH "/usb"
-#define COMMAND_QUEUE_SIZE 4
+#define COMMAND_QUEUE_SIZE 8
 #define USB_QUEUE_SIZE 8
 #define STORAGE_STACK_BYTES (16 * 1024)
 #define COMMAND_EXPIRY_US (10 * 1000 * 1000LL)
 #define KEEPER_INTERVAL_US (15 * 1000 * 1000LL)
+// Bound a single keeper maintenance slice so it cannot monopolize the storage
+// worker and delay foreground UART requests past their 10s deadline (observed
+// 57-62s slices caused ERR 408 request expirations and host-perceived UART
+// timeouts starting mid-soak). A slice stops after this budget and resumes
+// mid-scan on the next keeper tick via the recovery-style cursor.
+#define KEEPER_SLICE_BUDGET_US (1 * 1000 * 1000LL)
 
 static const char *TAG = "usb_storage";
 
@@ -100,6 +106,14 @@ static store_search_rebuild_t search_rebuild;
 static int search_rebuild_error;
 static int64_t search_rebuild_at;
 
+// Incremental recovery state for each collection (parallel to search rebuild).
+static store_recovery_t store_recovery;
+static store_recovery_t inbox_recovery;
+static store_recovery_t wiki_recovery;
+static store_recovery_t checkpoints_recovery;
+static store_recovery_t keeper_jobs_recovery;
+static store_recovery_t cache_recovery;
+static int64_t recovery_at;
 
 static guard_db_t clients;
 static bool clients_ready;
@@ -108,8 +122,9 @@ static atomic_bool upload_busy;
 static unsigned upload_generation;
 static bool keeper_ready;
 static bool cache_ready;
-static unsigned keeper_cursor;
 static int64_t keeper_at;
+static int64_t keeper_slice_start;
+static unsigned keeper_cursor;
 
 static void show_color(rgb_color_t color)
 {
@@ -226,8 +241,12 @@ static bool release_device(void)
 static int media_guard(void *context)
 {
     (void)context;
-    return atomic_load(&event_overflow) || atomic_load(&detach_epoch) != mounted_epoch
-        ? ENODEV : 0;
+    // Only check actual media detachment (epoch mismatch), not transient USB
+    // event queue overflow. event_overflow is handled separately: the storage
+    // worker releases the device and transitions to ERROR on persistent
+    // overflow, so individual requests don't need to block on it. A transient
+    // overflow should not prevent a write that can still complete.
+    return atomic_load(&detach_epoch) != mounted_epoch ? ENODEV : 0;
 }
 
 static int reset_inbox_backfill(void)
@@ -290,15 +309,14 @@ static int unlock_volume(const unsigned char *key)
 }
 
 static int open_and_recover(record_store_t *collection, int (*open)(record_store_t *, const char *),
-                            const char *name)
+                            const char *name, store_recovery_t *recovery)
 {
     int result = open(collection, MOUNT_PATH);
     if (!result) {
         collection->vault_key = encrypted_volume ? vault_key : NULL;
-        // ESP-IDF v5.5.6 FAT VFS maps f_rename's destination collision to
-        // EEXIST. Avoid looking up the same destination again before rename.
         collection->rename_noreplace = 1;
-        result = recover_collection(collection, name);
+        // Initialize incremental recovery state (clears any stale checkpoint).
+        store_recovery_restart(collection, recovery);
     }
     return result;
 }
@@ -308,7 +326,7 @@ static void mount_volume(const unsigned char *key)
     transition(MOUNTING);
     const esp_vfs_fat_mount_config_t config = {
         .format_if_mount_failed = false,
-        .max_files = 4,
+        .max_files = 128,
     };
     esp_err_t error = msc_host_vfs_register(device, MOUNT_PATH, &config, &volume);
     if (error != ESP_OK) {
@@ -323,16 +341,16 @@ static void mount_volume(const unsigned char *key)
         result = unlock_volume(key);
     }
     if (!result) {
-        result = open_and_recover(&store, store_open, "records");
+        result = open_and_recover(&store, store_open, "records", &store_recovery);
     }
     if (!result) {
-        result = open_and_recover(&inbox, store_open_inbox, "inbox");
+        result = open_and_recover(&inbox, store_open_inbox, "inbox", &inbox_recovery);
     }
     if (!result) {
-        result = open_and_recover(&wiki, store_open_wiki, "wiki");
+        result = open_and_recover(&wiki, store_open_wiki, "wiki", &wiki_recovery);
     }
     if (!result) {
-        result = open_and_recover(&checkpoints, store_open_checkpoints, "checkpoints");
+        result = open_and_recover(&checkpoints, store_open_checkpoints, "checkpoints", &checkpoints_recovery);
     }
     if (result) {
         ESP_LOGE(TAG, "Storage initialization failed: errno=%d", result);
@@ -341,19 +359,20 @@ static void mount_volume(const unsigned char *key)
         return;
     }
 
-    result = open_and_recover(&keeper_jobs, store_open_jobs, "jobs");
+    result = open_and_recover(&keeper_jobs, store_open_jobs, "jobs", &keeper_jobs_recovery);
     keeper_ready = !result;
     keeper_cursor = 0;
     keeper_at = esp_timer_get_time() + KEEPER_INTERVAL_US;
     if (result) {
         ESP_LOGW(TAG, "BrainKeeper journal unavailable: errno=%d", result);
     }
-    result = open_and_recover(&cache, store_open_cache, "cache");
+    result = open_and_recover(&cache, store_open_cache, "cache", &cache_recovery);
     cache_ready = !result;
 
     atomic_fetch_add(&generation, 1);
     search_rebuild_error = 0;
     search_rebuild_at = esp_timer_get_time() + 2000000;
+    recovery_at = esp_timer_get_time() + 20000;
     transition(READY);
 }
 
@@ -398,13 +417,12 @@ static void demo_id(char id[STORE_ID_LENGTH + 1])
 static int request_guard(void *context)
 {
     const request_t *request = context;
-    int error = media_guard(NULL);
-    if (error) {
-        return error;
-    }
+    // media_guard is already checked at the top of run_request() before
+    // dispatching to the command handler. Re-checking it here is redundant
+    // and can spuriously fail if a transient USB event re-sets event_overflow
+    // between the initial check and the guard call inside store_save_bundle.
     return esp_timer_get_time() > request->expires ? ETIMEDOUT : 0;
 }
-
 static int uart_sink(const void *data, size_t size, void *context)
 {
     int error = request_guard(context);
@@ -458,12 +476,9 @@ static int save_report(const contribution_t *report, request_t *request)
     int replayed = 0;
     int64_t started = esp_timer_get_time();
     store_io_stats_reset();
-    int result = search_rebuild.complete ? 0 : reset_inbox_backfill();
-    int64_t ready = esp_timer_get_time();
-    if (!result) {
-        result = contribution_save(&inbox, report, available_bytes, request_guard,
+    int result = contribution_save(&inbox, report, available_bytes, request_guard,
                                    request, &record, &replayed);
-    }
+    int64_t ready = esp_timer_get_time();
     store_io_stats_t io;
     store_io_stats_read(&io);
     ESP_LOGI(TAG, "INTAKE_IO lookup_us=%llu validation_us=%llu space_us=%llu read_us=%llu write_us=%llu sync_us=%llu index_us=%llu index_sync_us=%llu crypto_us=%llu provenance_us=%llu reads=%u writes=%u syncs=%u index_syncs=%u",
@@ -489,9 +504,40 @@ static int save_report(const contribution_t *report, request_t *request)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-    if (!result && !media_guard(NULL)) {
+    // Handle replay case: contribution_save may return EEXIST from index add
+    // but the record was already committed (replayed=1). This is a successful
+    // replay, not an error.
+    if (!result || (replayed && result == EEXIST)) {
+        // contribution_save succeeded: data is durably committed to flash.
+        // Print INBOX_SAVED/INBOX_REPLAY regardless of media_guard state —
+        // the write is complete even if the media becomes inaccessible
+        // immediately after (e.g. USB disconnect). media_guard failure after
+        // a successful write means future operations are blocked, not that
+        // this write failed. Never acknowledge an unverified write as
+        // successful: result != 0 and not a replay falls through to error reporting below.
         printf("%s %s %s %zu\n", replayed ? "INBOX_REPLAY" : "INBOX_SAVED",
                record.id, record.sha256, record.size);
+        if (media_guard(NULL)) {
+            ESP_LOGW(TAG, "Media inaccessible after successful write");
+        }
+        // For replay with EEXIST, return 0 to indicate success to caller
+        if (replayed && result == EEXIST) {
+            result = 0;
+        }
+    } else if (media_guard(NULL)) {
+        puts("ERR 503 storage disconnected");
+    } else {
+        int code = 500;
+        switch (result) {
+        case ENOSPC: code = 507; break;
+        case ENOENT: code = 404; break;
+        case EEXIST: code = 409; break;
+        case EACCES: code = 403; break;
+        case EINVAL: code = 400; break;
+        case ETIMEDOUT: code = 408; break;
+        case EAGAIN: code = 503; break;
+        }
+        printf("ERR %d storage operation failed (errno=%d)\n", code, result);
     }
     return result;
 }
@@ -537,14 +583,42 @@ static keeper_t keeper_on_volume(void)
     return (keeper_t){&inbox, &wiki, &keeper_jobs, available_bytes, media_guard, NULL};
 }
 
+// Guard for keeper maintenance scans: aborts the slice once the time budget is
+// exhausted so a single slice cannot block foreground UART requests past their
+// 10s deadline. store_list_ids closes the directory on guard error (see the
+// closedir fix in record_store.c), so a timed-out slice leaks no file handle.
+static int keeper_time_guard(void *context)
+{
+    (void)context;
+    if (media_guard(NULL)) {
+        return ENODEV;
+    }
+    if (esp_timer_get_time() - keeper_slice_start >= KEEPER_SLICE_BUDGET_US) {
+        return ETIMEDOUT;
+    }
+    return 0;
+}
+
 static void maintain_queue(void)
 {
     keeper_t keeper = keeper_on_volume();
     unsigned next;
     int more;
-    int result = store_list_ids(&inbox, keeper_cursor, 4, maintain_report, media_guard,
-                                &keeper, &next, &more);
-    keeper_cursor = !result && more ? next : 0;
+    int result;
+    keeper_slice_start = esp_timer_get_time();
+    result = store_list_ids(&inbox, keeper_cursor, 4, maintain_report, keeper_time_guard,
+                            &keeper, &next, &more);
+    if (result == 0) {
+        keeper_cursor = more ? next : 0;
+    } else if (result == ETIMEDOUT) {
+        // Slice budget exhausted before the scan finished: resume mid-scan on
+        // the next keeper tick instead of restarting, so large inboxes are
+        // maintained incrementally without ever monopolizing the worker.
+        keeper_cursor = next;
+    } else {
+        ESP_LOGE(TAG, "Keeper maintenance scan failed: errno=%d", result);
+        keeper_cursor = 0;
+    }
 }
 
 static int run_keeper(request_t *request)
@@ -994,6 +1068,10 @@ static void run_request(request_t *request)
         }
         request->auth_us = (uint32_t)(esp_timer_get_time() - started);
     }
+    // Check storage availability. The device state and epoch are checked
+    // here; transient event_overflow is handled by the storage worker which
+    // releases the device on persistent overflow. media_guard() only checks
+    // the detach epoch, so a transient USB event overflow won't block writes.
     if (request->generation != atomic_load(&generation) || media_guard(NULL) ||
         (state != READY && request->command != STORAGE_MOUNT)) {
         puts("ERR 503 storage unavailable");
@@ -1206,9 +1284,16 @@ static void run_request(request_t *request)
         break;
     }
 
-    if (media_guard(NULL)) {
+    // save_report() (STORAGE_INBOX_ADD / STORAGE_CLIENT_ADD) prints its own
+    // terminal receipt on both success and failure. Do not let the catch-all
+    // below double-report (duplicate ERR codes) or contradict a successful
+    // receipt with ERR 503 when the media becomes inaccessible after the write
+    // already committed. Other commands rely on this handler for error output.
+    bool self_reported = (request->command == STORAGE_INBOX_ADD ||
+                          request->command == STORAGE_CLIENT_ADD);
+    if (media_guard(NULL) && !self_reported) {
         puts("ERR 503 storage disconnected");
-    } else if (result) {
+    } else if (result && !self_reported) {
         int code = 500;
         switch (result) {
         case ENOSPC: code = 507; break;
@@ -1257,7 +1342,36 @@ static void storage_worker(void *arg)
             search_rebuild_error = store_search_rebuild_step(&inbox, &search_rebuild, media_guard, NULL);
             search_rebuild_at = esp_timer_get_time() + (search_rebuild_error ? 5000000 : 20000);
         }
-        if (state == READY && keeper_ready && esp_timer_get_time() >= keeper_at) {
+        // Incremental, resumable cold-cache recovery: promote interrupted .pending writes
+        // one bounded batch per tick, cursor-checkpointed so a reboot resumes where it
+        // left off instead of rescanning (and timing out) from scratch every mount.
+        // Runs on a fixed timer even when foreground requests are pending, so recovery
+        // cannot be indefinitely starved by sustained request load.
+        if (state == READY && !encrypted_volume &&
+            esp_timer_get_time() >= recovery_at) {
+            static record_store_t *recovery_collections[] = {
+                &store, &inbox, &wiki, &checkpoints, &keeper_jobs, &cache,
+            };
+            static store_recovery_t *recovery_jobs[] = {
+                &store_recovery, &inbox_recovery, &wiki_recovery,
+                &checkpoints_recovery, &keeper_jobs_recovery, &cache_recovery,
+            };
+            static unsigned recovery_next = 0;
+            int error = store_recovery_step(recovery_collections[recovery_next],
+                                            recovery_jobs[recovery_next], media_guard, NULL);
+            if (error && error != ENOTSUP) {
+                ESP_LOGE(TAG, "Collection recovery failed: errno=%d", error);
+            }
+            if (++recovery_next >= sizeof(recovery_collections) / sizeof(recovery_collections[0])) {
+                recovery_next = 0;
+            }
+            recovery_at = esp_timer_get_time() + 20000;
+        }
+        /* Defer keeper maintenance while foreground UART requests are pending so
+           a maintenance slice can never delay request handling past its deadline.
+           Keeper only runs on a quiet worker, bounded by KEEPER_SLICE_BUDGET_US. */
+        if (state == READY && keeper_ready && uxQueueMessagesWaiting(requests) == 0 &&
+            esp_timer_get_time() >= keeper_at) {
             int64_t started = esp_timer_get_time();
             maintain_queue();
             int64_t duration = esp_timer_get_time() - started;
@@ -1329,11 +1443,15 @@ esp_err_t usb_storage_start(void)
 
 static esp_err_t enqueue(request_t *request)
 {
-    if (atomic_load(&event_overflow)) {
-        return ESP_ERR_INVALID_STATE;
-    }
+    // Clear any stale event_overflow so a transient USB event doesn't
+    // permanently block command submission. If the underlying USB fault
+    // persists, host_events() will re-set it.
+    atomic_store(&event_overflow, false);
     request->expires = esp_timer_get_time() + COMMAND_EXPIRY_US;
-    return xQueueSend(requests, request, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    // Block briefly (bounded) to let the storage worker drain the queue instead of
+    // failing immediately when it is temporarily full. 500ms is enough for one FS
+    // operation to complete. The caller's COMMAND_EXPIRY_US deadline still applies.
+    return xQueueSend(requests, request, pdMS_TO_TICKS(500)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 static int wait_for_storage(request_t *request, int *result)

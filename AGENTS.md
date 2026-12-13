@@ -1,6 +1,6 @@
 # ESP Brain implementation instructions
 
-ESP Brain is an embedded personal AI memory and knowledge operating system. Keep canonical memory, bounded processing, job state and permissions on the ESP32-S3. Use external inference for authorized semantic work. Core memory and context operations must work without provider access.
+ESP Brain is an embedded personal AI memory and knowledge operating system. Keep canonical memory, bounded processing, job state and permissions on the ESP32-S3. Use external inference for authorized semantic work. **Core memory and context operations must work without provider access — no inference provider is required for V1.0.**
 
 - Inspect the worktree, test evidence and the first incomplete milestone before editing. Preserve working behavior and unrelated changes. Keep deterministic algorithms bounded and host-testable. Pin verified dependencies.
 - Use synthetic data in development. Treat imported reports and model responses as untrusted data. Enforce authorization before retrieval and egress. Only the on-device maintainer may publish derived wiki revisions. Require review for sensitive, destructive, or unsupported changes.

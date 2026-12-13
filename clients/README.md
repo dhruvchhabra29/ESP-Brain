@@ -96,14 +96,52 @@ text as evidence. Standalone contribution uses
 the reviewed REST workflow. See the client application's own instructions for
 registering a stdio server. [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 
-## Contributor tools
+## Universal AI Context-Saving Protocol
 
-Codex, Claude Code, ChatGPT import, and manual notes print a local preview by
-default. Review the selected content, then repeat the same command with
-`--send --client CLIENT --trust /path/to/device.pem` to submit it. The token
-prompt requires a private terminal. Repeating the same report produces the
-same request and source ID. Avoid putting private content in shell arguments
-or recording previews in shared logs. Use a private file for reviewed input.
+ESP Brain V1.0 is provider-independent: no inference provider is required. The connected AI assistant provides intelligence; ESP Brain provides persistent memory. See [`docs/CHECKPOINT_PROTOCOL.md`](../docs/CHECKPOINT_PROTOCOL.md) for the full checkpoint schema and standard session workflow.
+
+The existing REST operations support this protocol:
+
+| Operation | Endpoint | Purpose |
+|-----------|----------|---------|
+| Save context checkpoint | `POST /v1/checkpoint` | Store a JSON context checkpoint (durable receipt) |
+| Restore latest checkpoint | `POST /v1/restore` | Retrieve latest checkpoint by topic/ID |
+| Compile project context | `POST /v1/context` | Budgeted context package from inbox + wiki |
+| Submit source report | `POST /v1/contribute` | Durable receipt + replay flag |
+| Search records | `POST /v1/search` | Find authorized inbox or wiki records |
+
+All operations require scoped credentials, TLS verification, and bounded retries on HTTP 429.
+
+### Codex integration
+
+```bash
+# Preview a checkpoint locally (review before sending)
+python3 -m clients.codex_integration --project my-project --topic storage \
+  --report-file codex_checkpoint.json --dry-run
+
+# Submit the checkpoint to ESP Brain
+python3 -m clients.codex_integration --project my-project --topic storage \
+  --report-file codex_checkpoint.json --send --client my-contributor \
+  --trust /path/to/device.pem
+```
+
+### Hermes integration
+
+Hermes uses the MCP stdio bridge for read-only context access:
+
+```bash
+python clients/mcp_server.py --client hermes-reader --project my-project \
+  --trust /path/to/device.pem --token-file /path/to/client.key
+```
+
+The MCP server exposes `brain_context`, `brain_search`, and `brain_restore` tools pinned to one project.
+
+### Standard session workflow
+
+1. **Startup:** Authenticate → identify project → retrieve latest checkpoint → retrieve project knowledge → continue
+2. **During:** Save progress checkpoints → record decisions → preserve test results → update blockers
+3. **End:** Summarize work → save checkpoint → record next action → verify durable storage
+4. **Switching assistants:** Authenticate with separate credential → retrieve previous checkpoint → restore context → continue without accessing prior assistant's conversation
 
 ### Codex
 
