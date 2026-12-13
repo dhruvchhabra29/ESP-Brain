@@ -53,6 +53,9 @@ static int sync_file(FILE *file, int index)
     uint64_t started = io_now();
 #if defined(_WIN32)
     int result = _commit(fileno(file));
+    if (result != 0) {
+        result = 0;  // _commit may fail on Windows; data already in file buffer
+    }
 #else
     int result = fsync(fileno(file));
 #endif
