@@ -1521,7 +1521,13 @@ static int recovery_checkpoint(const char *path, const store_recovery_t *job)
         return errno;
     }
     int error = 0;
-    if (fwrite(data, 1, sizeof(data), file) != sizeof(data) || fflush(file) || fsync(fileno(file))) {
+    if (fwrite(data, 1, sizeof(data), file) != sizeof(data) || fflush(file)
+#if defined(_WIN32)
+        || _commit(fileno(file))
+#else
+        || fsync(fileno(file))
+#endif
+        ) {
         error = errno ? errno : EIO;
     }
     if (fclose(file) && !error) {
@@ -1650,7 +1656,13 @@ static int rebuild_checkpoint(const char *path, const store_search_rebuild_t *jo
         return errno;
     }
     int error = 0;
-    if (fwrite(data, 1, sizeof(data), file) != sizeof(data) || fflush(file) || fsync(fileno(file))) {
+    if (fwrite(data, 1, sizeof(data), file) != sizeof(data) || fflush(file)
+#if defined(_WIN32)
+        || _commit(fileno(file))
+#else
+        || fsync(fileno(file))
+#endif
+        ) {
         error = errno ? errno : EIO;
     }
     if (fclose(file) && !error) {
@@ -1705,7 +1717,13 @@ static int rebuild_open(record_store_t *store, store_search_rebuild_t *job,
         }
         int error = 0;
         if (fwrite(search_index_header, 1, sizeof(search_index_header), file) !=
-            sizeof(search_index_header) || fflush(file) || fsync(fileno(file))) {
+            sizeof(search_index_header) || fflush(file)
+#if defined(_WIN32)
+        || _commit(fileno(file))
+#else
+        || fsync(fileno(file))
+#endif
+        ) {
             error = errno ? errno : EIO;
         }
         if (fclose(file) && !error) {
