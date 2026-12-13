@@ -705,7 +705,7 @@ static void test_recovery_multiple_pending(const char *mount)
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "cccccccccccccccccccccccccccccccc",
     };
-    store_record_t saved[3] = {{0}};
+    store_record_t saved[3] = {0};
     int replayed = 0;
     assert(store_open_inbox(&store, mount) == 0);
     for (unsigned i = 0; i < 3; ++i) {
