@@ -706,12 +706,10 @@ static int write_file(const char *path, const void *data, size_t size)
     ++record_io_stats.write_opens;
     int error = 0;
     errno = 0;
-    if (size > 0 && data) {
-        if (fwrite(data, 1, size, file) != size || fflush(file) != 0) {
-            error = errno ? errno : EIO;
-        } else if (sync_file(file, 0) != 0) {
-            error = errno;
-        }
+    if (fwrite(data, 1, size, file) != size || fflush(file) != 0) {
+        error = errno ? errno : EIO;
+    } else if (sync_file(file, 0) != 0) {
+        error = errno;
     }
     if (fclose(file) != 0 && !error) {
         error = errno;
@@ -803,7 +801,7 @@ static int verify_header(record_store_t *store, const char *id, int pending, sto
         return ENOENT;
     }
     if (!S_ISDIR(entry.st_mode)) {
-        return ENOENT;
+        return EILSEQ;
     }
 
     snprintf(path, sizeof(path), "%s/manifest.json", directory);
@@ -901,7 +899,7 @@ static int promote(record_store_t *store, const char *id)
     }
 #endif
     struct stat entry;
-    if (stat(committed, &entry) == 0 && S_ISDIR(entry.st_mode)) {
+    if (stat(committed, &entry) == 0) {
         return EEXIST;
     }
     return rename(pending, committed) == 0 ? 0 : errno;
@@ -946,14 +944,20 @@ static int mkdir_p(const char *path)
     for (char *p = tmp + 1; *p; ++p) {
         if (*p == '/') {
             *p = 0;
-            if (ESPBIN_MKDIR(tmp) != 0 && errno != EEXIST) {
-                return errno;
+            struct stat st;
+            if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                if (ESPBIN_MKDIR(tmp) != 0) {
+                    return errno;
+                }
             }
             *p = '/';
         }
     }
-    if (ESPBIN_MKDIR(tmp) != 0 && errno != EEXIST) {
-        return errno;
+    struct stat st;
+    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        if (ESPBIN_MKDIR(tmp) != 0) {
+            return errno;
+        }
     }
     return 0;
 }
