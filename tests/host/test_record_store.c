@@ -15,8 +15,7 @@
 #include <unistd.h>
 
 #if defined(_WIN32)
-#define ESPBIN_MKDIR(p) _mkdir(p)
-#include <io.h>
+#define ESPBIN_MKDIR(p) mkdir(p)
 #else
 #define ESPBIN_MKDIR(p) mkdir(p, 0700)
 #endif

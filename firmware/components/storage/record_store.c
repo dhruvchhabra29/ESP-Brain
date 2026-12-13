@@ -18,6 +18,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #elif defined(_WIN32)
 /* Windows SHA-256: self-contained, no OpenSSL dependency */
+#include <io.h>
 #else
 #include <openssl/sha.h>
 #endif
@@ -26,6 +27,12 @@
 #define PATH_LIMIT 184
 #define RECOVERY_SCAN_LIMIT 4096
 #define SEARCH_INDEX_TOKEN_LIMIT 64
+
+#if defined(_WIN32)
+#define ESPBIN_MKDIR(p) mkdir(p)
+#else
+#define ESPBIN_MKDIR(p) mkdir(p, 0700)
+#endif
 
 static const unsigned char search_index_header[STORE_SEARCH_INDEX_HEADER_SIZE] = {
     'E', 'B', 'S', 'I', 1, 0, 0, 0
@@ -44,7 +51,11 @@ static uint64_t io_now(void)
 static int sync_file(FILE *file, int index)
 {
     uint64_t started = io_now();
+#if defined(_WIN32)
+    int result = _commit(fileno(file));
+#else
     int result = fsync(fileno(file));
+#endif
     if (index) {
         record_io_stats.index_sync_us += io_now() - started;
         ++record_io_stats.index_sync_calls;
@@ -535,8 +546,8 @@ static void win_sha256_transform(uint32_t s[8], const uint8_t blk[64]) {
     }
     a=s[0];b=s[1];c=s[2];d=s[3];e=s[4];f=s[5];g=s[6];h=s[7];
     for (int i = 0; i < 64; i++) {
-        t1 = h + WIN_ROTR(e,6)^WIN_ROTR(e,11)^WIN_ROTR(e,25) + WIN_CH(e,f,g) + WIN_K[i] + w[i];
-        t2 = WIN_ROTR(a,2)^WIN_ROTR(a,13)^WIN_ROTR(a,22) + WIN_MAJ(a,b,c);
+        t1 = h + (WIN_ROTR(e,6) ^ WIN_ROTR(e,11) ^ WIN_ROTR(e,25)) + WIN_CH(e,f,g) + WIN_K[i] + w[i];
+        t2 = (WIN_ROTR(a,2) ^ WIN_ROTR(a,13) ^ WIN_ROTR(a,22)) + WIN_MAJ(a,b,c);
         h=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;
     }
     s[0]+=a;s[1]+=b;s[2]+=c;s[3]+=d;s[4]+=e;s[5]+=f;s[6]+=g;s[7]+=h;
@@ -584,7 +595,7 @@ int store_sha256(const void *data, size_t size, char hash[STORE_HASH_LENGTH + 1]
 
 static int ensure_directory(const char *path)
 {
-    if (mkdir(path, 0700) == 0) {
+    if (ESPBIN_MKDIR(path) == 0) {
         return 0;
     }
     if (errno != EEXIST) {
@@ -933,13 +944,13 @@ static int mkdir_p(const char *path)
     for (char *p = tmp + 1; *p; ++p) {
         if (*p == '/') {
             *p = 0;
-            if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
+            if (ESPBIN_MKDIR(tmp) != 0 && errno != EEXIST) {
                 return errno;
             }
             *p = '/';
         }
     }
-    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
+    if (ESPBIN_MKDIR(tmp) != 0 && errno != EEXIST) {
         return errno;
     }
     return 0;
