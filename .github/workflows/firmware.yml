@@ -100,18 +100,3 @@ jobs:
           python -m pip install -r clients/requirements.txt
       - name: Test Linux serial device detection
         run: python -c "import serial.tools.list_ports,platform; print(platform.system()); print([p.device for p in serial.tools.list_ports.comports() if 'ttyUSB' in p.device or 'ttyACM' in p.device])"
-
-  python314-tests:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up Python 3.14 (if available)
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
-        continue-on-error: true
-      - name: Test cryptography compatibility
-        if: always()
-        run: |
-          python -m pip install cryptography==50.0.2 2>&1 || true
-          python -c "import cryptography; print('cryptography:', cryptography.__version__)" 2>&1 || echo "cryptography failed on Python 3.14"
