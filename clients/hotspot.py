@@ -9,14 +9,16 @@ import time
 from pathlib import Path
 
 import serial
+import portalocker
 
 if __package__:
     from .private_input import read_secret
 else:
     from private_input import read_secret
 
-
 DEFAULT_SSID = "ESP Brain"
+
+UART_LOCK_PATH = str(Path.home() / ".esp-brain" / "uart.lock")
 
 
 def validate_network(ssid, password):
@@ -68,10 +70,22 @@ def hotspot_network(ssid=None, *, profile=None):
 
 
 def connect(port):
+    # Acquire cross-process UART lock (same mechanism as mcp_usb_server.py)
+    lock_fd = None
+    try:
+        lock_fd = portalocker.Lock(
+            UART_LOCK_PATH, mode="w",
+            flags=os.O_CREAT | os.O_RDWR, timeout=0,
+        )
+    except (IOError, OSError, portalocker.LockException):
+        raise RuntimeError("Another process holds the UART lock")
+
     connection = serial.Serial(baudrate=115200, timeout=0.25, write_timeout=3)
     connection.port = port
     connection.dtr = connection.rts = False
     connection.open()
+    # Store lock for release by the caller
+    connection._uart_lock = lock_fd
     return connection
 
 
@@ -124,7 +138,8 @@ def main():
             ssid, password = hotspot_network(args.ssid)
         except (OSError, ValueError) as error:
             parser.error(str(error))
-    with connect(args.port) as connection:
+    connection = connect(args.port)
+    try:
         if args.stop:
             connection.write(b"link-stop\n")
             expect(connection, b"LINK inactive")
@@ -143,6 +158,18 @@ def main():
             print("Hotspot started at https://192.168.4.1/")
             if args.persist:
                 print("Saved the hotspot profile for automatic startup")
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+        # Release cross-process UART lock
+        lock_fd = getattr(connection, "_uart_lock", None)
+        if lock_fd is not None:
+            try:
+                lock_fd.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ import os
 import platform
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -71,6 +72,7 @@ def save_config(config):
     with tmp.open("w") as f:
         json.dump(config, f, indent=2)
     tmp.chmod(0o600)
+    _set_windows_private(tmp)
     tmp.replace(CONFIG_FILE)
 
 
@@ -83,6 +85,7 @@ def backup_config():
     backup = BACKUP_DIR / f"config-{ts}.json"
     shutil.copy2(CONFIG_FILE, backup)
     backup.chmod(0o600)
+    _set_windows_private(backup)
     return backup
 
 
@@ -134,13 +137,44 @@ def detect_agents():
     return agents
 
 
+def _set_windows_private(filepath):
+    """Restrict file access to the current user only on Windows.
+
+    On Windows, os.chmod(0o600) only sets the read-only attribute — it does
+    not restrict read access by other users. This function uses icacls to
+    remove inherited permissions and grant full control only to the current
+    user, providing genuinely restrictive ACLs equivalent to Unix 0o600.
+    """
+    if platform.system() != "Windows":
+        return
+    try:
+        username = os.environ.get("USERNAME", "")
+        # Remove inherited permissions
+        subprocess.run(
+            ["icacls", str(filepath), "/inheritance:r"],
+            capture_output=True, check=False,
+        )
+        # Grant current user full control
+        if username:
+            subprocess.run(
+                ["icacls", str(filepath), "/grant", f"{username}:F"],
+                capture_output=True, check=False,
+            )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        pass
+
+
 def save_token(token):
     """Save the bearer token to an owner-only file."""
     ensure_config_dir()
     token_file = CONFIG_DIR / "token.txt"
     with token_file.open("w") as f:
         f.write(token.strip())
-    token_file.chmod(0o600)
+    try:
+        token_file.chmod(0o600)
+    except OSError:
+        pass
+    _set_windows_private(token_file)
     return token_file
 
 
@@ -185,6 +219,7 @@ def configure_mcp(agent_type, project, client_name, token, endpoint, trust_file)
     with config_path.open("w") as f:
         json.dump(mcp_config, f, indent=2)
     config_path.chmod(0o600)
+    _set_windows_private(config_path)
 
     return config_path
 

@@ -13,11 +13,14 @@ automatic memory integration.
    ```
 2. Run the installer:
    ```bash
+   # macOS / Linux:
    python3 setup.py
+   # Windows:
+   python setup.py
    ```
 3. Follow the prompts to provision credentials, configure MCP, and install
    Claude Code native hooks.
-4. Verify: `python3 setup.py --doctor`
+4. Verify: `python3 setup.py --doctor` (macOS/Linux) or `python setup.py --doctor` (Windows)
 
 ## What Gets Installed
 
@@ -55,6 +58,7 @@ Once configured, Claude Code automatically:
 You can also run the installer directly:
 
 ```bash
+# macOS / Linux:
 # Check current status
 python3 setup.py --status
 
@@ -66,6 +70,21 @@ python3 setup.py --repair
 
 # Remove ESP Brain configuration
 python3 setup.py --uninstall
+```
+
+```cmd
+# Windows:
+# Check current status
+python setup.py --status
+
+# Run self-diagnostics
+python setup.py --doctor
+
+# Repair configuration problems
+python setup.py --repair
+
+# Remove ESP Brain configuration
+python setup.py --uninstall
 ```
 
 ## MCP Tools Available to Claude Code
