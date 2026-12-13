@@ -798,7 +798,7 @@ static int verify_header(record_store_t *store, const char *id, int pending, sto
     record_path(store, id, pending, directory);
     struct stat entry;
     if (stat(directory, &entry) != 0) {
-        return errno;
+        return ENOENT;
     }
     if (!S_ISDIR(entry.st_mode)) {
         return EILSEQ;
@@ -901,9 +901,6 @@ static int promote(record_store_t *store, const char *id)
     struct stat entry;
     if (stat(committed, &entry) == 0) {
         return EEXIST;
-    }
-    if (errno != ENOENT) {
-        return errno;
     }
     return rename(pending, committed) == 0 ? 0 : errno;
 }
