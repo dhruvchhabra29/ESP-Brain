@@ -10,6 +10,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -45,7 +46,11 @@ static int collect(const void *data, size_t size, void *context)
 
 static int space(uint64_t *available, void *context)
 {
-    *available = *(const uint64_t *)context;
+    if (context) {
+        *available = *(const uint64_t *)context;
+    } else {
+        *available = UINT64_MAX;
+    }
     return 0;
 }
 
