@@ -49,7 +49,7 @@ static int space(uint64_t *available, void *context)
     if (context) {
         *available = *(const uint64_t *)context;
     } else {
-        *available = UINT64_MAX;
+        *available = 0;
     }
     return 0;
 }
