@@ -167,7 +167,7 @@ def main():
         lock_fd = getattr(connection, "_uart_lock", None)
         if lock_fd is not None:
             try:
-                lock_fd.close()
+                lock_fd.__exit__(None, None, None)
             except Exception:
                 pass
 

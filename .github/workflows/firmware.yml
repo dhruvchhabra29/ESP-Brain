@@ -48,7 +48,7 @@ jobs:
       - name: Test serial port detection
         run: python -c "import serial.tools.list_ports; print([p.device for p in serial.tools.list_ports.comports()])"
       - name: Test cross-platform locking
-        run: python -c "import portalocker, os, tempfile; l=portalocker.Lock(tempfile.mktemp(),'w',flags=os.O_CREAT|os.O_RDWR,timeout=0); print('portalocker exclusive lock OK'); l.close()"
+        run: python -c "import portalocker, os, tempfile; l=portalocker.Lock(tempfile.mktemp(),'w',flags=os.O_CREAT|os.O_RDWR,timeout=0); print('portalocker exclusive lock OK')"
       - name: Run host tests
         run: sh tests/host/run.sh
       - name: Test HTTPS clients and encrypted snapshots

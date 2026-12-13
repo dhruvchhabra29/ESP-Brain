@@ -215,7 +215,7 @@ def open_uart(device=None, baud=BAUD_115200):
     except (serial.SerialException, OSError) as e:
         # Release lock on failure
         try:
-            lock_fd.close()
+            lock_fd.__exit__(None, None, None)
         except Exception:
             pass
         print(f"UART config error: {e}", file=sys.stderr)
@@ -229,7 +229,7 @@ def close_uart(fd):
         lock_fd = getattr(fd, "_uart_lock", None)
         if lock_fd is not None:
             try:
-                lock_fd.close()
+                lock_fd.__exit__(None, None, None)
             except Exception:
                 pass
         fd.close()
