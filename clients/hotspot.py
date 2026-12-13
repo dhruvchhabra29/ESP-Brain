@@ -35,7 +35,10 @@ def hotspot_network(ssid=None, *, profile=None):
     if profile is None:
         profile = Path.home() / ".config" / "esp-brain" / "hotspot.json"
     try:
-        fd = os.open(profile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        open_flags = os.O_RDONLY | os.O_NONBLOCK
+        if hasattr(os, "O_NOFOLLOW"):
+            open_flags |= os.O_NOFOLLOW
+        fd = os.open(profile, open_flags)
     except FileNotFoundError:
         name = DEFAULT_SSID if ssid is None else ssid
         try:

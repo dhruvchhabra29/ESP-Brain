@@ -36,14 +36,16 @@ def sync(link, repo, contributor, project, topic, cursor):
     if (receipt.get("sha256") != hashlib.sha256(payload["body"].encode()).hexdigest()
             or receipt.get("size") != len(payload["body"].encode())):
         raise ValueError("Device returned a different contribution receipt")
-    with tempfile.NamedTemporaryFile(mode="w", dir=cursor.parent, delete=False) as handle:
-        staged = Path(handle.name)
-        try:
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=cursor.parent, delete=False) as handle:
+            staged = Path(handle.name)
             json.dump({"head": head, "scope": scope}, handle)
             handle.flush()
             os.fsync(handle.fileno())
-            os.replace(staged, cursor)
-        finally:
+        os.replace(staged, cursor)
+    finally:
+        if staged:
             staged.unlink(missing_ok=True)
     return receipt
 
