@@ -60,7 +60,11 @@ def hotspot_network(ssid=None, *, profile=None):
 
     with os.fdopen(fd, encoding="utf-8") as saved:
         metadata = os.fstat(saved.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("The hotspot profile must be an owner-only regular file")
+        if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
+            raise ValueError("The hotspot profile must be an owner-only regular file")
+        if metadata.st_mode & 0o077:
             raise ValueError("The hotspot profile must be an owner-only regular file")
         try:
             network = json.load(saved)
