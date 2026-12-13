@@ -4,9 +4,11 @@ cd "$(dirname "$0")/../.."
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 set --
-if [ "$(uname -s)" != Darwin ]; then
-    set -- -lcrypto -lm
-fi
+case "$(uname -s)" in
+    Darwin*) ;;
+    MINGW*|MSYS*) ;;
+    *) set -- -lcrypto -lm ;;
+esac
 "${CC:-cc}" -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Werror \
     -I firmware/components/storage/include \
     firmware/components/storage/record_store.c firmware/components/storage/contribution.c firmware/components/storage/vault.c \
