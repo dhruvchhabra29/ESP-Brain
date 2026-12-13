@@ -944,21 +944,11 @@ static int mkdir_p(const char *path)
     for (char *p = tmp + 1; *p; ++p) {
         if (*p == '/') {
             *p = 0;
-            struct stat st;
-            if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
-                if (ESPBIN_MKDIR(tmp) != 0) {
-                    return errno;
-                }
-            }
+            ESPBIN_MKDIR(tmp);
             *p = '/';
         }
     }
-    struct stat st;
-    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        if (ESPBIN_MKDIR(tmp) != 0) {
-            return errno;
-        }
-    }
+    ESPBIN_MKDIR(tmp);
     return 0;
 }
 
