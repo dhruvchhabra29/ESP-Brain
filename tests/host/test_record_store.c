@@ -906,7 +906,7 @@ int main(int argc, char **argv)
     assert(store_open(&store, argv[1]) == 0);
     assert(store_save(&store, id, note, 3, space, NULL, &free_bytes, &record, &replayed) == ENOSPC);
     assert(store_read(&store, id, &record, collect, NULL) == ENOENT);
-    free_bytes = 1024 * 1024;
+    free_bytes = 1024 * 1024 * 1024;
     assert(store_save(&store, "../bad", note, 3, space, NULL, &free_bytes, &record, &replayed) == EINVAL);
     assert(store_save(&store, id, note, STORE_NOTE_LIMIT + 1, space, NULL, &free_bytes, &record, &replayed) == EINVAL);
     assert(store_save(&store, id, note, 3, space, NULL, &free_bytes, &record, &replayed) == 0);
