@@ -803,7 +803,7 @@ static int verify_header(record_store_t *store, const char *id, int pending, sto
         return ENOENT;
     }
     if (!S_ISDIR(entry.st_mode)) {
-        return EILSEQ;
+        return ENOENT;
     }
 
     snprintf(path, sizeof(path), "%s/manifest.json", directory);
@@ -901,7 +901,7 @@ static int promote(record_store_t *store, const char *id)
     }
 #endif
     struct stat entry;
-    if (stat(committed, &entry) == 0) {
+    if (stat(committed, &entry) == 0 && S_ISDIR(entry.st_mode)) {
         return EEXIST;
     }
     return rename(pending, committed) == 0 ? 0 : errno;
