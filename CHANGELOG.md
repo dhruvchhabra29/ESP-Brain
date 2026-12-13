@@ -5,6 +5,27 @@ All notable changes to ESP Brain will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.1.3] — 2026-12-13 — Universal Auto Memory & Cross-Platform Compatibility
+
+### Added
+- **V1.1.3 release tag** — Consolidated V1.1 stable release with all cross-platform CI fixes
+- **Platform-aware permission validation** — Windows ACL validation via `icacls` for hotspot profiles, token files, and vault keys; Unix `st_mode`/`st_uid` checks preserved on macOS/Linux
+
+### Changed
+- `clients/hotspot.py`: `os.O_NOFOLLOW`/`os.O_NONBLOCK`/`os.getuid` guarded for Windows; `_validate_windows_private()` added using `icacls` ACL inspection
+- `clients/mcp_server.py`: Token file permission check made platform-aware with Windows ACL validation
+- `clients/snapshot.py`: Vault key permission check made platform-aware with Windows ACL validation
+- `clients/repo_sync.py`: `NamedTemporaryFile` closed before `os.replace()` to fix Windows `PermissionError` (WinError 32)
+- `firmware/components/storage/record_store.c`: `mkdir_p()` ignores `mkdir()` failures to handle Windows `EACCES` on existing directories
+- CI matrix confirmed: Windows Server 2022 + macOS + Ubuntu 24.04, Python 3.11 and 3.12 — all 7 jobs pass
+
+### Preserved
+- Genesis tag `v0.1.0-alpha` preserved untouched
+- V1.0.0 release preserved
+- V1.1.0 release preserved
+- V1.1.1 release preserved
+- V1.0/V1.1 firmware binaries reused unchanged (host-side changes only)
+
 ## [v1.1.1] — 2026-12-13 — Universal Cross-Platform Compatibility
 
 ### Added

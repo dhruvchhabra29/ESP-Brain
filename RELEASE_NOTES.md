@@ -1,8 +1,8 @@
-# ESP Brain V1.1.1 — Release Notes
+# ESP Brain V1.1.3 — Release Notes
 
-**Version:** v1.1.1 — Universal Cross-Platform Compatibility  
-**Tag:** v1.1.1  
-**Previous release:** v1.1.0 — Universal Auto Memory  
+**Version:** v1.1.3 — Universal Auto Memory & Cross-Platform Compatibility  
+**Tag:** v1.1.3  
+**Previous release:** v1.1.1 — Universal Cross-Platform Compatibility  
 **Genesis tag:** v0.1.0-alpha preserved untouched  
 **V1.0.0 release:** Preserved  
 

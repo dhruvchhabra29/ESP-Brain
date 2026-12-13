@@ -1,6 +1,6 @@
 # ESP Brain — Multi-Agent Integration Guide
 
-**Version:** v1.1.1 — Universal Cross-Platform Compatibility  
+**Version:** v1.1.3 — Universal Auto Memory & Cross-Platform Compatibility  
 **Date:** 2026-12-13
 
 ---

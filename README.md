@@ -165,6 +165,7 @@ Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 ## Links
 
 - **Repository:** https://github.com/dhruvchhabra29/ESP-Brain
+- **Release v1.1.3:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v1.1.3
 - **Release v1.1.1:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v1.1.1
 - **Release v1.1.0:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v1.1.0
 - **Release v1.0.0:** https://github.com/dhruvchhabra29/ESP-Brain/releases/tag/v1.0.0
